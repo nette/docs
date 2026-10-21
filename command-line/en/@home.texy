@@ -41,7 +41,7 @@ How much code does it take to make all of this work? Surprisingly little. You wr
 ```php
 use Nette\CommandLine\Attributes as Cli;
 use Nette\CommandLine\Command;
-use Nette\CommandLine\Parser;
+use Nette\CommandLine\Runner;
 
 final class ImageConverter
 {
@@ -70,13 +70,11 @@ require __DIR__ . '/vendor/autoload.php';
 
 $converter = new ImageConverter;
 $program = Command::from($converter->convert(...));
-
-$parser = new Parser;
-$args = $parser->parse($program);
-exit($args->run());
+$runner = new Runner($program, title: 'Converter', version: '1.0');
+exit($runner->run());
 ```
 
-Writing `$converter->convert(...)` doesn't call the method, it passes it on. `Command::from()` reads from it what the script accepts. `Parser` then reads the command line and checks the values. Finally `run()` calls your method with the right values. Whatever the method returns becomes the exit code of the script. That's how the shell, CI or another script learns how things went: 0 means success, anything else a problem.
+Writing `$converter->convert(...)` doesn't call the method, it passes it on. `Command::from()` reads from it what the script accepts, and `Runner` takes care of the rest: it parses the command line, checks the values and calls the method. The title and the version are what the script prints for `--version`. Whatever the method returns becomes the exit code of the script. That's how the shell, CI or another script learns how things went: 0 means success, anything else a problem.
 
 And since people at the command line have their habits, the script copes with all the usual spellings: `--format png`, `--format=png` and `-f png` mean the same, single-letter options can be stuck together (`-nf png` is `-n -f png`), and options may stand anywhere between the files.
 
@@ -84,40 +82,13 @@ And since people at the command line have their habits, the script copes with al
 Help and Errors
 ===============
 
-Every decent script should have help and report mistakes clearly. Both take just a few lines; extend the part of `convert.php` that runs the method like this (the two new `use` lines belong at the top, with the others):
-
-```php
-use Nette\CommandLine\HelpRenderer;
-use Nette\CommandLine\UsageException;
-
-$converter = new ImageConverter;
-$program = Command::from($converter->convert(...));
-$program->addFlag('--help', 'Print this help', alias: '-h', standalone: true);
-
-$parser = new Parser;
-$renderer = new HelpRenderer;
-
-try {
-	$args = $parser->parse($program);
-	if ($args->get('--help')) {
-		$renderer->render($args->command);
-		exit(0);
-	}
-	exit($args->run());
-
-} catch (UsageException $e) {
-	$renderer->renderError($e);
-	exit(2);
-}
-```
-
-The flag `--help` is standalone, so it works even when the user hasn't given the required files. The parser checks nothing else in that case. `HelpRenderer` builds the help from the descriptions in the attributes and prints it for `$args->command`, the command the user selected; in a script without commands, that's the whole program. Now try running `php convert.php --help`:
+Now try running `php convert.php --help`. `Runner` has given the script the options `--help` and `--version`, and built the help from the descriptions in the attributes:
 
 [* help.webp .(Help of the script in a terminal) *]
 
 You didn't have to write it, and yet it is complete, aligned and in color. And since it comes from the same method that does the work, it will never claim anything other than what the script really can do.
 
-Mistakes are taken care of by the `catch` block. When the user makes a typo or enters nonsense, the parser throws `UsageException`, and instead of a stack trace `renderError()` turns it into a clear answer:
+The script is just as well prepared for mistakes. When the user makes a typo or enters nonsense, they don't get a stack trace but a clear answer:
 
 ```
 $ php convert.php --fromat png photo.jpg
@@ -128,8 +99,6 @@ Error: Option `--format`: expects `jpg`, `png` or `webp`, `gif` given.
 ```
 
 The help is printed right below the message, so the user doesn't have to look anything up, and the script ends with exit code 2, the usual way to report a wrong command line. Your method isn't called at all in that case, so it never runs with nonsensical values.
-
-This block that runs the program is the same in every script, so you write it once and from then on only change what goes into `$program`.
 
 
 Without Attributes
@@ -145,13 +114,12 @@ $command = new Command('convert');
 $command->addOption('--format', 'Target format', alias: '-f', enum: ['jpg', 'png', 'webp']);
 $command->addArgument('files', 'Images to convert', repeatable: true);
 
-$parser = new Parser;
-$args = $parser->parse($command);
+$args = (new Parser)->parse($command);
 $args->get('--format');  // 'png'
 $args->get('files');     // ['photo.jpg', 'logo.png']
 ```
 
-The help and errors are handled exactly as above. Everything options and arguments can do is on the page [Arguments, Options and Commands |arguments].
+Keep in mind, though, that `Parser` only reads. It doesn't handle the help or report mistakes for you, so a wrong command line ends with an exception. How to add that, or how to bring in `Runner` here as well, is shown on the page [Arguments, Options and Commands |arguments], which also covers everything options and arguments can do.
 
 
 Several Commands
@@ -169,13 +137,15 @@ You don't have to rewrite anything. Each command is one method with the `#[Cli\C
 
 ```php
 $tools = new ImageTools;  // contains the methods convert() and resize()
-$program = new Command('images');
+$program = new Command('images', commandRequired: true);
 $program->addFlag('--quiet', 'Print nothing but errors', alias: '-q');
-$program->addFlag('--help', 'Print this help', alias: '-h', standalone: true);
 $program->addCommandsFrom($tools);
+
+$runner = new Runner($program);
+exit($runner->run());
 ```
 
-The rest of the script, the parser, the help and the errors, is the same as in `convert.php`. Since `render($args->command)` prints the help of the selected command, each command gets its own help (`php images.php convert --help`). Commands can be nested too, so `php images.php cache clear`, for example, is the command `clear` inside the command `cache`. More in [Commands |arguments#Commands].
+`commandRequired: true` says that the tool does nothing without a command, so `images.php` alone is reported as a mistake. Each command gets its own help (`php images.php convert --help`), and commands can be nested, so `php images.php cache clear`, for example, is the command `clear` inside the command `cache`. More in [Commands |arguments#Commands].
 
 
 Terminal Output
@@ -218,19 +188,15 @@ On top of that, text is printed exactly as it is. Some libraries look for color 
 Testing
 =======
 
-Finally, good news for everyone who writes tests: you test the script without running it from the command line. You pass the parser the individual words of the command line as if the user had typed them, and check what it read from them or which mistake it reported. The parser reports a wrong command line with `ParseException`, a kind of the `UsageException` we caught above. The example uses [Nette Tester |tester:]:
+Finally, good news for everyone who writes tests: you test the script without running it from the command line. You pass `run()` the individual words of the command line as if the user had typed them, and catch the error output in memory. The example uses [Nette Tester |tester:]:
 
 ```php
-$parser = new Parser;
+$output = fopen('php://memory', 'w+');
+$runner = new Runner($program, err: new Console($output));
+$exitCode = $runner->run(['--format', 'gif', 'photo.jpg']);
 
-Assert::exception(
-	fn() => $parser->parse($program, ['--format', 'gif', 'photo.jpg']),
-	ParseException::class,
-	'Option `--format`: expects `jpg`, `png` or `webp`, `gif` given.',
-);
-
-$args = $parser->parse($program, ['photo.jpg', '--dry-run']);
-Assert::same(0, $args->run());
+Assert::same(2, $exitCode);
+Assert::contains('expects `jpg`, `png` or `webp`', stream_get_contents($output, offset: 0));
 ```
 
 More in [Testing |arguments#Testing].

@@ -2,6 +2,226 @@ Upgrading
 *********
 
 
+Upgrading to Version 4.0
+========================
+
+Do you only define users in `security: users:` or the ACL in the configuration, and implement none of the library's interfaces? Then you most likely don't need to change anything in your code. Watch out for two things: an [ACL in which roles inherit from each other and have denials |#acl], and [code that works with the identity after a logout |#identity]. **Users stay logged in:** identities that version 3.x stored in sessions are read by version 4.0.
+
+The minimum required PHP version is 8.4, and the library needs `nette/utils` 4.1. If you use Nette Security with other parts of Nette, it needs `nette/application` 3.3.2, `nette/di` 3.2.4 and `nette/http` 3.4 or newer.
+
+.[tip]
+A part of the work can be done for you by [DressCode |tools:coding-standard#Newer PHP and Nette] with the `dresscode/upgrade-nette` package: it rewrites renamed classes and constants and reports what it cannot rewrite. See [Upgrading Nette |https://dresscode.run/en/upgrading-nette].
+
+The biggest change concerns authorization: access is now decided by [voters |authorization] instead of an authorizator that `User` asked about each role of the user. You call `$user->isAllowed()` the same way as before, and the [ACL |acl] from the configuration keeps working, because `Nette\Security\Permission` is one of the voters.
+
+
+Authorization
+-------------
+
+The ACL votes like other voters, see [ACL as a Voter |acl#ACL as a Voter]. An explicit `deny()` rule forbids access even if another voter allows it. For a role or a resource the ACL doesn't know, the ACL abstains, so `$user->isAllowed()` returns `false` (unless another voter allows access) instead of throwing an exception. A typo in a resource name is therefore no longer revealed by an exception. The method `Permission::isAllowed()` is final; if your subclass of `Permission` overrides it, write a voter instead.
+
+**In the ACL, a rule of a role now takes precedence over everything the role has inherited.** Previously, the rule for the more specific resource won, even if it belonged only to an ancestor. So `deny('admin')` did not cancel a permission that `admin` had inherited for the `article` resource. Now it does.
+
+Watch out, it works the other way round too: `allow('admin')` now cancels an inherited denial as well, such as `deny('guest', 'article')`. If a denial is to hold for all roles, write it as `deny(null, 'article')`. Then it is cancelled only by a rule that explicitly allows a role to access the same or a more specific resource.
+
+If you don't use `deny()` or your roles don't inherit from each other, nothing changes. Otherwise, version 3.2 helps you adjust the rules, see the section [Preparing the ACL for Version 4.0 |#acl]. Regardless of that, the method `removeAllow()` called without arguments now keeps the rules that deny individual privileges, and `removeDeny()` those that allow them.
+
+An empty array of privileges no longer means all of them. The call `$acl->allow('editor', 'article', [])` ends with an exception, because rules put together from a database would thus allow everything where nobody selected anything; all privileges are expressed by `null`. And `deny()` given only a condition no longer opens the ACL to everyone when the condition is not met. Version 3.2.10 reports both.
+
+If your ACL comes from the configuration, `$user->getAuthorizator()` no longer returns it but throws an exception, and `getAuthorizatorIfExists()` returns `null`, because the ACL is now a voter and not an authorizator. Wherever you need the ACL itself, have the `Nette\Security\Permission` service passed to you.
+
+Your own authorizator implementing `Nette\Security\Authorizator` still works, but it is deprecated: if it is a service, Nette reports it as deprecated and names the service. The methods `User::setAuthorizator()`, `getAuthorizator()` and `getAuthorizatorIfExists()` are deprecated as well. Rewrite it as a voter. The voter gets all the roles of the user at once, so instead of answering for one role it checks them with `isInRole()`:
+
+```php
+// before
+class MyAuthorizator implements Nette\Security\Authorizator
+{
+	public function isAllowed(?string $role, ?string $resource, ?string $privilege): bool
+	{
+		return $role === 'admin' || ($role === 'editor' && $resource === 'article');
+	}
+}
+
+// after
+use Nette\Security\Principal;
+
+class MyVoter implements Nette\Security\Voter
+{
+	use Nette\Security\TypedVoter;
+
+	protected function decide(Principal $principal, ?string $resource, ?string $privilege): bool
+	{
+		return $principal->isInRole('admin')
+			|| ($principal->isInRole('editor') && $resource === 'article');
+	}
+}
+```
+
+Are your rules naturally keyed by role? Then the voter can go through the roles one by one and keep the shape of the original method:
+
+```php
+protected function decide(Principal $principal, ?string $resource, ?string $privilege): bool
+{
+	return array_any(
+		$principal->getRoles(),
+		fn(string $role) => $role === 'admin' || ($role === 'editor' && $resource === 'article'),
+	);
+}
+```
+
+Where the authorizator returned `false`, the voter abstains, so that another voter may still allow access; see [How Voters Reach a Decision |authorization#How Voters Reach a Decision]. Watch out if your authorizator only made an ACL stricter. As an authorizator it still replaces the ACL of the user, but as a voter it stands next to it, and what the ACL allows is allowed. So for whatever is to be denied, the voter must return `Vote::Forbid`.
+
+The trait `TypedVoter` asks the voter only about what the types of the parameters of `decide()` accept. You can also write the method of the `Voter` interface itself, but then declare it exactly as the interface has it, `vote(Principal $principal, mixed $resource, string|\UnitEnum|null $privilege): Vote`; a narrower type such as `?string $privilege` ends with a fatal error. The privilege reaches the voter exactly as it was passed to `isAllowed()`, which besides a name now also accepts a case of an enum, see [Enums Instead of Strings |authorization#Enums Instead of Strings].
+
+If you create the `User` object yourself, its third parameter is now a list of voters. Since `Permission` is a voter, `new User($storage, $authenticator, $acl)` keeps working. You cannot pass your own authorizator there, though; until you rewrite it as a voter, set it with the deprecated method `setAuthorizator()`.
+
+Roles are just names. The `Nette\Security\Role` interface is deprecated, an identity whose `getRoles()` returns role objects throws an exception, and `Permission::isAllowed()` accepts the role only as a string. Assertions receive names, and `getQueriedRole()` and `getQueriedResource()` return names, too. The `Nette\Security\Resource` interface stays: it tells the ACL which of its resources an object is.
+
+An assertion that compared the user with an entity, typically to check who owns it, is rewritten as a voter. Ownership is checked by the `hasId()` method of the [principal |authorization#Principal: Who the Decision Is About], which is never true for a user who is not logged in:
+
+```php
+// before
+$acl->allow('registered', 'article', 'edit', function (Permission $acl): bool {
+	$role = $acl->getQueriedRole(); // Registered object holding the user ID
+	$resource = $acl->getQueriedResource(); // Article object
+	return $role->id === $resource->authorId;
+});
+
+$acl->isAllowed(new Registered($user->getId()), $article, 'edit');
+
+// after
+use Nette\Security\Principal;
+
+class ArticleVoter implements Nette\Security\Voter
+{
+	use Nette\Security\TypedVoter;
+
+	protected function decide(Principal $principal, Article $article, string $privilege): bool
+	{
+		return $privilege === 'edit'
+			&& $principal->isInRole('registered')
+			&& $principal->hasId($article->authorId);
+	}
+}
+
+$user->isAllowed($article, 'edit');
+```
+
+Comparing with `$user->getId()` gives no such certainty: a visitor would pass for an article without an author, because both values are `null`.
+
+The method `User::getRoles()` is final and returns the same roles as the principal. The method `User::isAllowed()` is final as well: a subclass of `User` that overrides it ends with a fatal error, so move its rules into a voter. The property `User::$authenticatedRole` is deprecated because it is never used.
+
+Did you use `$user->isLoggedIn()` as a permission, and now want to ask through `isAllowed()`? You most likely still get by with it, and a presenter is reserved this way by the attribute `#[Requires(loggedIn: true)]`. If you want a voter that allows a logged-in user the cases of the enum `Access`, its method looks like this:
+
+```php
+protected function decide(Principal $principal, Access $access): bool
+{
+	return $principal->isLoggedIn();
+}
+```
+
+Don't add a role to the users in `security: users:` instead: identities already stored in sessions keep their old roles until the user logs in again.
+
+
+Preparing the ACL for Version 4.0 .[#toc-acl]
+---------------------------------
+
+Get your rules ready before the upgrade. First, update to the latest version 3.2. It answers the same way as before, but when you ask about something version 4.0 answers differently, it warns you with an `E_USER_DEPRECATED` message. In development mode Tracy shows it to you, in production it is written to the log and the application keeps running.
+
+Let's look at an example. A trainee in a newsroom should be able to do everything an editor can, except delete:
+
+```php
+$acl->addRole('editor');
+$acl->addRole('trainee', 'editor'); // the trainee inherits from the editor
+$acl->addResource('article');
+$acl->addResource('comment');
+
+$acl->allow('editor', ['article', 'comment']);
+$acl->deny('trainee', null, 'delete'); // the trainee must not delete anything
+```
+
+In version 3.2, however, the trainee does delete articles. The permission inherited from the editor is for a particular resource, so it takes precedence over the general denial. As soon as you ask `$acl->isAllowed('trainee', 'article', 'delete')`, you get this message:
+
+```
+Role 'trainee' is allowed 'delete' on 'article' by an inherited rule, but nette/security 4.0 will deny it. Add $acl->deny('trainee', 'article', 'delete') to deny it now, or $acl->allow('trainee', 'article', 'delete') to keep it allowed. See https://doc.nette.org/security/upgrading#toc-acl
+```
+
+Of the two rules it offers, choose the one that matches your intention and add it to the others. Both versions understand it in the same way, so the message disappears and the upgrade no longer changes the answer:
+
+```php
+// the trainee doesn't delete, which was the intention
+$acl->deny('trainee', ['article', 'comment'], 'delete');
+
+// or the trainee keeps deleting as before
+$acl->allow('trainee', ['article', 'comment'], 'delete');
+```
+
+If your ACL is in the [configuration], write the same in the `rules` section, for example `- [trainee, [article, comment], delete]` under the `deny` key.
+
+A message appears only when somebody asks about the thing. If you don't want to wait, ask about everything yourself. Add a temporary action to one of your presenters that goes through all roles, resources and privileges and prints the messages one below another:
+
+```php
+#[Nette\DI\Attributes\Inject]
+public Nette\Security\Authorizator $acl; // in version 3.2 this is your ACL
+
+public function actionCheckAcl(): void
+{
+	set_error_handler(function (int $severity, string $message): bool {
+		echo '<p>', htmlspecialchars($message);
+		return true;
+	}, E_USER_DEPRECATED);
+
+	foreach ($this->acl->getRoles() as $role) {
+		foreach ($this->acl->getResources() as $resource) {
+			foreach (['view', 'edit', 'delete', null] as $privilege) { // privileges of your application, null asks without a privilege
+				$this->acl->isAllowed($role, $resource, $privilege);
+			}
+		}
+	}
+
+	$this->terminate();
+}
+```
+
+First deal with the messages that name a particular privilege, and then run the action again, because the others often disappear along with them. If one with `null` in place of the privilege remains, be careful: such a rule applies to all privileges at once, so after adding it, check the answers for the particular ones too.
+
+.[note]
+If a rule has a condition, that is, a callback that expects an actual object, it gets only the name of the resource during this walk and may end with an error. Check such queries directly in the application.
+
+
+Authentication and Identity .[#toc-identity]
+--------------------------------------------
+
+**The identity belongs only to a logged-in user.** After a logout and after the login expires, the methods `$user->getIdentity()` and `$user->getId()` return `null`. They used to keep returning the previous user, so wherever the code forgot to check the login, a logged-out user could get to something they should not have.
+
+So go through the places where you call these methods and think about what happens when someone who is not logged in gets there:
+
+- `$user->getIdentity()->name` now reads from `null` there
+- move the comparison `$article->authorId === $user->getId()` into a [voter |authorization#May This User Edit This Article?], whose principal has the method `hasId()` for ownership; otherwise a visitor would pass for an article without an author
+- to find out whose login has expired, call `$user->getExpiredId()`; Nette does not remember those who logged out themselves
+- in the `$onLoggedOut` event, the identity is still available, so you can keep recording the logout
+
+You don't have to look for them by hand. First, update to version 3.2.10 and nette/application to 3.3.2 (or 3.2.14). When your code reads the identity of someone who is no longer logged in, it warns you with an `E_USER_DEPRECATED` message with the file and line. In development mode Tracy shows it to you, in production it is written to the log and the application keeps running. So log in, log out and go through the application, or let the messages gather in the log for a while.
+
+Once the places are fixed, set `security: authentication: persistIdentity: false` in the configuration. Version 3.2 then returns `null` as well and you can try everything out before the upgrade. Version 4.0 accepts this option with the value `false` too, so you can remove it later. The value `true` keeps the identity in version 3.2 without the messages, but in version 4.0 it ends with an error, because the identity can no longer be kept. Calling `logout(true)` works without a change.
+
+The method `setAuthenticator()` now discards the identity loaded earlier in the request, so it passes through the `wakeupIdentity()` method of the authenticator you have just set.
+
+The `Nette\Security\IAuthenticator` interface has been removed; implement `Nette\Security\Authenticator`, whose method `authenticate()` takes the username and the password. The legacy service names `user`, `nette.userStorage`, `nette.authenticator` and `nette.authorizator` have been removed as well; use `security.user`, `security.userStorage`, `security.authenticator` and `security.authorizator`, or autowiring.
+
+If you implement `Nette\Security\IIdentity` yourself, declare the return type `string|int` of `getId()` and add the method `getData()`, which returns the user data as an array. The class `Nette\Security\Identity` is now just an alias of `SimpleIdentity`. The method `IdentityHandler::getGuestIdentity()`, which since version 3.2.4 gave an identity even to a visitor who was not logged in, is no longer called, so you can delete it; the role of a visitor is set by `$user->guestRole`.
+
+Reading a key of `SimpleIdentity` that is not among its data throws `Nette\MemberAccessException`; previously it returned `null`. This also concerns adding to an array that doesn't exist yet, such as `$identity->cart[] = $item`, so create the key first: `$identity->cart = []`.
+
+It can catch you where you don't expect it: an identity restored from the session may have been created by an older version of your own application, before you added the key. Read keys added later with `??`, such as `$identity->theme ?? 'light'`.
+
+`SimpleIdentity` stores its ID, roles and data together with the public and protected properties of a subclass. If your subclass has private properties that should survive in the session, extend `__serialize()` and `__unserialize()`. Identities saved in sessions by version 3.x are read without problems.
+
+With the [cookie storage |authentication#Storage for Logged-in User], the value of the cookie is only a token, which `User` never takes as the identity of the user. The authenticator must implement `IdentityHandler` and exchange the token for the identity in `wakeupIdentity()`, otherwise `User` throws `Nette\InvalidStateException`. This has been the case since version 3.2.8.
+
+The magic properties `$user->id`, `$user->roles`, `$user->logoutReason`, `$user->authenticator` and `$user->authorizator` are deprecated; call the methods `getId()`, `getRoles()`, `getLogoutReason()` and so on. The properties `$user->identity` and `$user->loggedIn` stay. The constants `User::MANUAL` and `User::INACTIVITY` have been removed; use `User::LogoutManual` and `User::LogoutInactivity`. Deprecated constants and methods now trigger `E_USER_DEPRECATED` when used.
+
+
 Upgrading to Version 3.1
 ========================
 
@@ -20,4 +240,4 @@ Upgrading to Version 3.0
 - the `Nette\Security\Passwords` class is now used as an object, i.e. the methods are no longer static
 
 {{maintitle: Upgrading Nette Security: What Changed in Each Version}}
-{{description: What changed in Nette Security 3.1 and 3.0 and how to update your code, including the new UserStorage and IdentityHandler interfaces in version 3.1.}}
+{{description: What changed in Nette Security 4.0, 3.1 and 3.0 and how to update your code, including the move from authorizators to voters in version 4.0.}}

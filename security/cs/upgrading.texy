@@ -2,6 +2,226 @@ Upgrade
 *******
 
 
+Upgrade na verzi 4.0
+====================
+
+Definujete jen uživatele v `security: users:` nebo ACL v konfiguraci a neimplementujete žádné z rozhraní knihovny? Pak nejspíš nemusíte ve svém kódu měnit nic. Pozor si dejte na dvě věci: na [ACL, ve kterém role od sebe dědí a mají zákazy |#acl], a na [kód, který pracuje s identitou i po odhlášení |#identity]. **Uživatelé zůstanou přihlášení:** identity, které do session uložila verze 3.x, verze 4.0 načte.
+
+Minimální požadovaná verze PHP je 8.4 a knihovna potřebuje `nette/utils` 4.1. Pokud Nette Security používáte s dalšími částmi Nette, potřebuje `nette/application` 3.3.2, `nette/di` 3.2.4 a `nette/http` 3.4 nebo novější.
+
+.[tip]
+Část práce za vás udělá [DressCode |tools:coding-standard#Novější PHP a Nette] s balíčkem `dresscode/upgrade-nette`: přepíše přejmenované třídy a konstanty a ohlásí, co přepsat nedokáže. Viz [Upgrade Nette |https://dresscode.run/cs/upgrading-nette].
+
+Největší změna se týká autorizace: o přístupu nyní rozhodují [votery |authorization] místo autorizátoru, kterého se `User` ptal na každou roli uživatele. Metodu `$user->isAllowed()` voláte stejně jako dřív a [ACL |acl] z konfigurace funguje dál, protože `Nette\Security\Permission` je jedním z voterů.
+
+
+Autorizace
+----------
+
+ACL hlasuje jako ostatní votery, viz [ACL jako voter |acl#ACL jako voter]. Výslovné pravidlo `deny()` přístup zakáže, i když ho jiný voter povolí. U role nebo zdroje, které ACL nezná, se ACL zdrží, takže `$user->isAllowed()` vrátí `false` (pokud přístup nepovolí jiný voter), místo aby vyhodilo výjimku. Překlep v názvu zdroje tak už výjimka neodhalí. Metoda `Permission::isAllowed()` je finální; pokud ji váš potomek třídy `Permission` přepisuje, napište místo toho voter.
+
+**V ACL má nyní pravidlo role přednost před vším, co role zdědila.** Dřív vyhrálo pravidlo pro konkrétnější zdroj, i když patřilo jen předkovi. Zákaz `deny('admin')` tak nezrušil povolení, které `admin` zdědil pro zdroj `article`. Teď ho zruší.
+
+Pozor, platí to i naopak: `allow('admin')` nově zruší i zděděný zákaz, třeba `deny('guest', 'article')`. Má-li zákaz platit pro všechny role, zapište ho jako `deny(null, 'article')`. Zruší ho pak jen pravidlo, které některé roli přístup k témuž nebo konkrétnějšímu zdroji výslovně povolí.
+
+Pokud `deny()` nepoužíváte nebo vaše role od sebe nedědí, nic se nemění. V ostatních případech vám s úpravou pravidel pomůže verze 3.2, postup najdete v sekci [Příprava ACL na verzi 4.0 |#acl]. Bez ohledu na to metoda `removeAllow()` volaná bez argumentů nově ponechá pravidla, která jednotlivé operace zakazují, a `removeDeny()` ta, která je povolují.
+
+Prázdné pole operací už neznamená všechny. Zápis `$acl->allow('editor', 'article', [])` skončí výjimkou, protože pravidla skládaná z databáze by tak povolila všechno tam, kde nikdo nic nevybral; všechny operace vyjadřuje `null`. A volání `deny()`, kterému předáte jen podmínku, už při jejím nesplnění neotevře ACL všem. Obojí ohlásí verze 3.2.10.
+
+Pokud máte ACL z konfigurace, `$user->getAuthorizator()` ho už nevrací, ale vyhodí výjimku, a `getAuthorizatorIfExists()` vrátí `null`, protože ACL je nyní voter, a ne autorizátor. Kde potřebujete samotné ACL, nechte si předat službu `Nette\Security\Permission`.
+
+Vlastní autorizátor implementující `Nette\Security\Authorizator` funguje dál, ale je zastaralý: pokud je to služba, Nette ohlásí, že je zastaralá, a uvede její název. Zastaralé jsou i metody `User::setAuthorizator()`, `getAuthorizator()` a `getAuthorizatorIfExists()`. Přepište ho na voter. Voter dostane všechny role uživatele najednou, takže místo odpovědi za jednu roli je ověří pomocí `isInRole()`:
+
+```php
+// dříve
+class MyAuthorizator implements Nette\Security\Authorizator
+{
+	public function isAllowed(?string $role, ?string $resource, ?string $privilege): bool
+	{
+		return $role === 'admin' || ($role === 'editor' && $resource === 'article');
+	}
+}
+
+// nyní
+use Nette\Security\Principal;
+
+class MyVoter implements Nette\Security\Voter
+{
+	use Nette\Security\TypedVoter;
+
+	protected function decide(Principal $principal, ?string $resource, ?string $privilege): bool
+	{
+		return $principal->isInRole('admin')
+			|| ($principal->isInRole('editor') && $resource === 'article');
+	}
+}
+```
+
+Jsou vaše pravidla přirozeně rozdělená podle rolí? Pak může voter procházet role jednu po druhé a zachovat podobu původní metody:
+
+```php
+protected function decide(Principal $principal, ?string $resource, ?string $privilege): bool
+{
+	return array_any(
+		$principal->getRoles(),
+		fn(string $role) => $role === 'admin' || ($role === 'editor' && $resource === 'article'),
+	);
+}
+```
+
+Kde autorizátor vracel `false`, voter se zdrží, aby přístup mohl povolit ještě jiný voter; viz [Jak se votery dohodnou |authorization#Jak se votery dohodnou]. Pozor, pokud váš autorizátor jen zpřísňoval ACL. Jako autorizátor ACL uživatele dál nahrazuje, jako voter ale stojí vedle něj a co ACL povolí, je povolené. Na to, co má být zakázané, proto musí voter vrátit `Vote::Forbid`.
+
+Trait `TypedVoter` se voteru zeptá jen na to, co přijímají typy parametrů metody `decide()`. Můžete místo ní napsat i přímo metodu rozhraní `Voter`, pak ji ale deklarujte přesně tak, jak ji má ono, tedy `vote(Principal $principal, mixed $resource, string|\UnitEnum|null $privilege): Vote`; užší typ, třeba `?string $privilege`, skončí fatální chybou. Operace dorazí do voteru přesně tak, jak ji dostala metoda `isAllowed()`, která kromě názvu nově přijímá i případ enumu, viz [Enumy místo řetězců |authorization#Enumy místo řetězců].
+
+Pokud objekt `User` vytváříte sami, jeho třetím parametrem je nyní seznam voterů. Protože `Permission` je voter, `new User($storage, $authenticator, $acl)` funguje dál. Vlastní autorizátor tam ale předat nelze; dokud ho nepřepíšete na voter, nastavte ho zastaralou metodou `setAuthorizator()`.
+
+Role jsou jen názvy. Rozhraní `Nette\Security\Role` je zastaralé, identita, jejíž `getRoles()` vrací objekty rolí, vyhodí výjimku a `Permission::isAllowed()` přijímá roli jen jako řetězec. Assertions dostávají názvy a názvy vracejí i `getQueriedRole()` a `getQueriedResource()`. Rozhraní `Nette\Security\Resource` zůstává: říká ACL, kterým z jeho zdrojů objekt je.
+
+Assertion, která porovnávala uživatele s entitou, typicky aby zjistila, komu patří, se přepíše na voter. Vlastnictví ověří metoda `hasId()` [principalu |authorization#Principal: o kom se rozhoduje], která pro nepřihlášeného uživatele nikdy neplatí:
+
+```php
+// dříve
+$acl->allow('registered', 'article', 'edit', function (Permission $acl): bool {
+	$role = $acl->getQueriedRole(); // objekt Registered s ID uživatele
+	$resource = $acl->getQueriedResource(); // objekt Article
+	return $role->id === $resource->authorId;
+});
+
+$acl->isAllowed(new Registered($user->getId()), $article, 'edit');
+
+// nyní
+use Nette\Security\Principal;
+
+class ArticleVoter implements Nette\Security\Voter
+{
+	use Nette\Security\TypedVoter;
+
+	protected function decide(Principal $principal, Article $article, string $privilege): bool
+	{
+		return $privilege === 'edit'
+			&& $principal->isInRole('registered')
+			&& $principal->hasId($article->authorId);
+	}
+}
+
+$user->isAllowed($article, 'edit');
+```
+
+Porovnání s `$user->getId()` takovou jistotu nedává: návštěvník by prošel u článku bez autora, protože obě hodnoty jsou `null`.
+
+Metoda `User::getRoles()` je finální a vrací tytéž role jako principal. Finální je i metoda `User::isAllowed()`: potomek třídy `User`, který ji přepisuje, skončí fatální chybou, takže pravidla z ní přesuňte do voteru. Property `User::$authenticatedRole` je zastaralá, protože se nikdy nepoužije.
+
+Používali jste `$user->isLoggedIn()` jako oprávnění a chcete se teď ptát přes `isAllowed()`? Nejspíš vám dál stačí, presenter jím vyhradíte atributem `#[Requires(loggedIn: true)]`. Chcete-li voter, který přihlášenému uživateli povolí případy enumu `Access`, vypadá jeho metoda takto:
+
+```php
+protected function decide(Principal $principal, Access $access): bool
+{
+	return $principal->isLoggedIn();
+}
+```
+
+Nepřidávejte místo toho uživatelům v `security: users:` roli: identity, které už jsou uložené v session, si staré role ponechají, dokud se uživatel znovu nepřihlásí.
+
+
+Příprava ACL na verzi 4.0 .[#toc-acl]
+-------------------------
+
+Pravidla si připravte ještě před upgradem. Aktualizujte nejprve na nejnovější verzi 3.2. Odpovídá stejně jako dřív, ale když se zeptáte na něco, na co verze 4.0 odpoví jinak, upozorní vás hlášením `E_USER_DEPRECATED`. Ve vývojovém režimu vám ho ukáže Tracy, na produkci se zapíše do logu a aplikace běží dál.
+
+Ukážeme si to na příkladu. Praktikant v redakci má smět všechno co redaktor, jen nemá mazat:
+
+```php
+$acl->addRole('editor');
+$acl->addRole('trainee', 'editor'); // praktikant dědí od redaktora
+$acl->addResource('article');
+$acl->addResource('comment');
+
+$acl->allow('editor', ['article', 'comment']);
+$acl->deny('trainee', null, 'delete'); // praktikant nesmí nic mazat
+```
+
+Jenže ve verzi 3.2 praktikant články maže. Povolení, které zdědil od redaktora, platí pro konkrétní zdroj, a má proto přednost před obecným zákazem. Jakmile se zeptáte `$acl->isAllowed('trainee', 'article', 'delete')`, dostanete hlášení:
+
+```
+Role 'trainee' is allowed 'delete' on 'article' by an inherited rule, but nette/security 4.0 will deny it. Add $acl->deny('trainee', 'article', 'delete') to deny it now, or $acl->allow('trainee', 'article', 'delete') to keep it allowed. See https://doc.nette.org/security/upgrading#toc-acl
+```
+
+Vyberte si z obou nabízených pravidel to, které odpovídá vašemu záměru, a přidejte ho k ostatním. Obě verze mu rozumějí stejně, takže hlášení zmizí a upgrade už odpověď nezmění:
+
+```php
+// praktikant nemaže, tak to bylo zamýšleno
+$acl->deny('trainee', ['article', 'comment'], 'delete');
+
+// nebo praktikant maže dál jako dosud
+$acl->allow('trainee', ['article', 'comment'], 'delete');
+```
+
+Máte-li ACL v [konfiguraci |configuration], zapíšete totéž do sekce `rules`, například `- [trainee, [article, comment], delete]` pod klíč `deny`.
+
+Hlášení se objeví, teprve když se na danou věc někdo zeptá. Nechcete-li čekat, zeptejte se na všechno sami. Do některého presenteru přidejte dočasnou akci, která projde všechny role, zdroje a operace a hlášení vypíše pod sebe:
+
+```php
+#[Nette\DI\Attributes\Inject]
+public Nette\Security\Authorizator $acl; // ve verzi 3.2 je to vaše ACL
+
+public function actionCheckAcl(): void
+{
+	set_error_handler(function (int $severity, string $message): bool {
+		echo '<p>', htmlspecialchars($message);
+		return true;
+	}, E_USER_DEPRECATED);
+
+	foreach ($this->acl->getRoles() as $role) {
+		foreach ($this->acl->getResources() as $resource) {
+			foreach (['view', 'edit', 'delete', null] as $privilege) { // operace vaší aplikace, null je dotaz bez operace
+				$this->acl->isAllowed($role, $resource, $privilege);
+			}
+		}
+	}
+
+	$this->terminate();
+}
+```
+
+Nejprve vyřešte hlášení, která jmenují konkrétní operaci, a pak akci spusťte znovu. S nimi totiž často zmizí i ta ostatní. Zůstane-li některé, kde je na místě operace `null`, dejte pozor: takové pravidlo platí pro všechny operace najednou, takže si po jeho doplnění ověřte i odpovědi na ty konkrétní.
+
+.[note]
+Má-li některé pravidlo podmínku, tedy callback, který čeká skutečný objekt, dostane při tomhle procházení jen název zdroje a může skončit chybou. Takové dotazy ověřte přímo v aplikaci.
+
+
+Autentizace a identita .[#toc-identity]
+---------------------------------------
+
+**Identita patří jen přihlášenému uživateli.** Po odhlášení a po vypršení přihlášení vracejí metody `$user->getIdentity()` a `$user->getId()` hodnotu `null`. Dřív vracely dál předchozího uživatele, takže kde se v kódu zapomnělo ověřit přihlášení, tam se odhlášený mohl dostat k tomu, k čemu neměl.
+
+Projděte proto místa, kde tyto metody voláte, a zamyslete se, co se stane, když se tam dostane někdo nepřihlášený:
+
+- zápis `$user->getIdentity()->name` tam nově sahá na `null`
+- porovnání `$article->authorId === $user->getId()` přesuňte do [voteru |authorization#Smí tenhle uživatel upravit tenhle článek?], jehož principal má na vlastnictví metodu `hasId()`; návštěvník by jinak prošel u článku bez autora
+- komu přihlášení vypršelo, zjistíte metodou `$user->getExpiredId()`; kdo se odhlásil sám, toho si Nette nepamatuje
+- v události `$onLoggedOut` je identita ještě k dispozici, takže odhlášení můžete dál zaznamenat
+
+Ručně je hledat nemusíte. Aktualizujte nejdřív na verzi 3.2.10 a nette/application na 3.3.2 (nebo 3.2.14). Když váš kód přečte identitu někoho, kdo už přihlášený není, upozorní vás na to hláškou `E_USER_DEPRECATED` i se souborem a řádkem. Ve vývojovém režimu vám ji ukáže Tracy, na produkci se zapíše do logu a aplikace běží dál. Přihlaste se tedy, odhlaste a projděte aplikaci, nebo nechte hlášky nějakou dobu sbírat v logu.
+
+Až místa opravíte, nastavte v konfiguraci `security: authentication: persistIdentity: false`. Verze 3.2 pak vrací také `null` a vy si všechno vyzkoušíte ještě před upgradem. Verze 4.0 tuto volbu s hodnotou `false` také přijme, takže ji můžete odstranit později. Hodnota `true` ve verzi 3.2 identitu uchová bez hlášek, ve verzi 4.0 ale skončí chybou, protože uchovat identitu už nejde. Volání `logout(true)` funguje beze změny.
+
+Metoda `setAuthenticator()` nově zahodí identitu, která se v požadavku načetla dřív, takže projde metodou `wakeupIdentity()` právě nastaveného autentikátoru.
+
+Rozhraní `Nette\Security\IAuthenticator` bylo odstraněno; implementujte `Nette\Security\Authenticator`, jehož metoda `authenticate()` přijímá uživatelské jméno a heslo. Odstraněny byly i staré názvy služeb `user`, `nette.userStorage`, `nette.authenticator` a `nette.authorizator`; používejte `security.user`, `security.userStorage`, `security.authenticator` a `security.authorizator`, nebo autowiring.
+
+Pokud sami implementujete `Nette\Security\IIdentity`, uveďte u `getId()` návratový typ `string|int` a doplňte metodu `getData()`, která vrací data uživatele jako pole. Třída `Nette\Security\Identity` je nyní jen aliasem `SimpleIdentity`. Metoda `IdentityHandler::getGuestIdentity()`, která od verze 3.2.4 dávala identitu i nepřihlášenému návštěvníkovi, se už nevolá, takže ji můžete smazat; roli návštěvníka určuje `$user->guestRole`.
+
+Čtení klíče `SimpleIdentity`, který mezi jejími daty není, vyhodí `Nette\MemberAccessException`; dříve vracelo `null`. Týká se to i přidávání do pole, které ještě neexistuje, jako `$identity->cart[] = $item`, proto klíč nejprve vytvořte: `$identity->cart = []`.
+
+Může vás to zaskočit tam, kde to nečekáte: identitu obnovenou ze session mohla vytvořit starší verze vaší vlastní aplikace, ještě než jste klíč přidali. Klíče přidané později proto čtěte s `??`, třeba `$identity->theme ?? 'light'`.
+
+`SimpleIdentity` ukládá své ID, role a data spolu s veřejnými a chráněnými property potomka. Pokud má váš potomek privátní property, které mají v session přežít, rozšiřte `__serialize()` a `__unserialize()`. Identity, které do session uložila verze 3.x, se načtou bez problémů.
+
+U [cookie úložiště |authentication#Úložiště přihlášeného uživatele] je hodnota cookie jen token, který `User` nikdy nepovažuje za identitu uživatele. Autentikátor musí implementovat `IdentityHandler` a v `wakeupIdentity()` token vyměnit za identitu, jinak `User` vyhodí `Nette\InvalidStateException`. Platí to už od verze 3.2.8.
+
+Magické property `$user->id`, `$user->roles`, `$user->logoutReason`, `$user->authenticator` a `$user->authorizator` jsou zastaralé; volejte metody `getId()`, `getRoles()`, `getLogoutReason()` a tak dále. Property `$user->identity` a `$user->loggedIn` zůstávají. Konstanty `User::MANUAL` a `User::INACTIVITY` byly odstraněny; používejte `User::LogoutManual` a `User::LogoutInactivity`. Zastaralé konstanty a metody nyní při použití vyvolají `E_USER_DEPRECATED`.
+
+
 Upgrade na verzi 3.1
 ====================
 
@@ -20,4 +240,4 @@ Upgrade na verzi 3.0
 - třída `Nette\Security\Passwords` se nyní používá jako objekt, tj. metody již nejsou statické
 
 {{maintitle: Upgrade Nette Security: změny v jednotlivých verzích}}
-{{description: Co se změnilo v Nette Security 3.1 a 3.0 a jak upravit kód, včetně nových rozhraní UserStorage a IdentityHandler ve verzi 3.1.}}
+{{description: Co se změnilo v Nette Security 4.0, 3.1 a 3.0 a jak upravit kód, včetně přechodu od authorizatorů k voterům ve verzi 4.0.}}

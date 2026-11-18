@@ -1,8 +1,15 @@
 Ověřování oprávnění (Autorizace)
 ********************************
 
-.[perex]
-Autorizace zjišťuje, zda má uživatel dostatečná oprávnění například pro přístup k určitému zdroji či pro provedení nějaké akce. Autorizace předpokládá předchozí úspěšnou autentizaci, tj. že uživatel je přihlášen.
+<div class=perex>
+
+Smí uživatel vstoupit do administrace? Upravit tenhle článek? Smazat cizí komentář? Na takové otázky odpovídá autorizace a v Nette na každou stačí jedno volání `$user->isAllowed()`:
+
+- pravidla píšete do malých tříd, každou u té části aplikace, které se týká
+- rozhodujete o konkrétních objektech, ne jen o rolích: článek smí upravit jeho autor
+- odhlášený uživatel ani návštěvník nezíská cizí práva, i když na to v kódu zapomenete myslet
+
+</div>
 
 → [Instalace a požadavky |@home#Instalace]
 
@@ -16,11 +23,13 @@ if ($user->isLoggedIn()) { // je uživatel přihlášen?
 }
 ```
 
+Takhle můžete vyhradit i celý presenter, a to atributem `#[Requires(loggedIn: true)]`. Pro takový web je to zcela legitimní kritérium. Votery, o kterých je většina této stránky, se začnou vyplácet, až do hry vstoupí druhý druh uživatelů, role nebo otázka, komu co patří. Pokud se přesto chcete už od začátku ptát přes `isAllowed()`, stačí [voter o jediném řádku |#Jak se votery dohodnou].
+
 
 Role
 ----
 
-Smyslem rolí je nabídnout přesnější řízení oprávnění a zůstat nezávislý na uživatelském jméně. Každému uživateli hned při přihlášení přiřkneme jednu či více rolí, ve kterých bude vystupovat. Role mohou být jednoduché řetězce například `admin`, `member`, `guest`, apod. Uvádí se jako druhý parametr konstruktoru `SimpleIdentity`, buď jako řetězec, nebo pole řetězců - rolí.
+Smyslem rolí je nabídnout přesnější řízení oprávnění a zůstat nezávislý na uživatelském jméně. Každému uživateli hned při přihlášení přiřkneme jednu či více rolí, ve kterých bude vystupovat. Role jsou jednoduché názvy, například `admin`, `member`, `guest`, apod. Uvádí se jako druhý parametr konstruktoru `SimpleIdentity`, buď jako řetězec, nebo pole řetězců.
 
 Jako autorizační kritérium nyní použijeme metodu `isInRole()`, která prozradí, zda uživatel vystupuje v dané roli:
 
@@ -30,91 +39,462 @@ if ($user->isInRole('admin')) { // je uživatel v roli admina?
 }
 ```
 
-Jak už víte, po odhlášení uživatele se nemusí smazat jeho identita. Tedy i nadále metoda `getIdentity()` vrací objekt `SimpleIdentity`, včetně všech udělených rolí. Nette Framework vyznává princip "less code, more security", kdy méně psaní vede k více zabezpečenému kódu, proto při zjišťování rolí nemusíte ještě ověřovat, zda je uživatel přihlášený. Metoda `isInRole()` pracuje s **efektivními rolemi,** tj. pokud je uživatel přihlášen, vychází z rolí uvedených v identitě, pokud přihlášen není, má automaticky speciální roli `guest` (nebo role [identity hosta |authentication#Identita hosta], pokud je nějaká poskytnuta).
+Nette Framework vyznává princip "less code, more security", kdy méně psaní vede k více zabezpečenému kódu, proto při zjišťování rolí nemusíte ještě ověřovat, zda je uživatel přihlášený. Metoda `isInRole()` pracuje s **efektivními rolemi,** tj. pokud je uživatel přihlášen, vychází z rolí uvedených v identitě, pokud přihlášen není, má automaticky speciální roli `guest`.
 
-
-Autorizátor
------------
-
-Kromě rolí zavedeme ještě pojmy zdroj a operace:
-
-- **role** je vlastnost uživatele - např. moderátor, redaktor, návštěvník, zaregistrovaný uživatel, správce...
-- **zdroj** (*resource*) je nějaký logický prvek webu - článek, stránka, uživatel, položka v menu, anketa, presenter, ...
-- **operace** (*operation*) je nějaká konkrétní činnost, kterou uživatel může či nemůže se zdrojem dělat - například smazat, upravit, vytvořit, hlasovat, ...
-
-Autorizátor je objekt, který rozhoduje, zda má daná *role* povolení provést určitou *operaci* s určitým *zdrojem*. Jde o objekt implementující rozhraní [api:Nette\Security\Authorizator] s jedinou metodou `isAllowed()`:
+Překlep v názvu role PHP neodhalí, `isInRole()` prostě vrátí `false`. Ochrání vás před ním enum, tedy výčet všech rolí, které vaše aplikace zná. Každému případu dejte jako hodnotu název role a používejte ho všude, kde byste jinak psali řetězec:
 
 ```php
-class MyAuthorizator implements Nette\Security\Authorizator
+enum Role: string
 {
-	public function isAllowed($role, $resource, $operation): bool
-	{
-		if ($role === 'admin') {
-			return true;
-		}
-		if ($role === 'user' && $resource === 'article') {
-			return true;
-		}
+	case Admin = 'admin';
+	case Editor = 'editor';
+	case Registered = 'registered';
+}
 
-		// ...
+// v autentikátoru
+return new SimpleIdentity($row->id, Role::Admin);
 
-		return false;
+// kdekoliv v aplikaci
+$user->isInRole(Role::Admin);
+```
+
+`Role::Admin` a `'admin'` je tatáž role, takže nic nemusíte převádět. Role načtené z databáze předáte identitě rovnou jako řetězce a enumem se můžete ptát i na role z [konfigurace |configuration]. Přidáte-li případ `Guest` s hodnotou `'guest'`, zeptáte se jím na nepřihlášeného uživatele. Metoda `getRoles()` vrací vždy názvy.
+
+
+Smí tenhle uživatel upravit tenhle článek?
+------------------------------------------
+
+Role prozradí, kdo uživatel je, jenže často to nestačí. Představte si blog, kde každý registrovaný uživatel může psát články, upravovat ale smí jen ty svoje. Tady nerozhoduje role, rozhoduje konkrétní článek: kdo je jeho autorem.
+
+Článek bude v našich příkladech obyčejný objekt, který nese ID, ID autora a informaci, zda je publikovaný a zda je zamčený:
+
+```php
+class Article
+{
+	public function __construct(
+		public int $id,
+		public int $authorId,
+		public bool $published = false,
+		public bool $locked = false,
+	) {
 	}
 }
 ```
 
-Autorizátor přidáme do konfigurace [jako službu|dependency-injection:services] DI kontejneru:
+Pravidla pro články sepíšeme do samostatné třídy, které se říká **voter**. Je to malý objekt, který rozhoduje o jednom druhu věcí, v našem případě o článcích. Implementuje rozhraní [api:Nette\Security\Voter] a díky traitu [api:Nette\Security\TypedVoter] v něm stačí napsat jedinou metodu, `decide()`:
+
+```php
+namespace App\Model;
+
+use Nette\Security\{Principal, TypedVoter, Voter};
+
+class ArticleVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Article $article, string $privilege): bool
+	{
+		return match ($privilege) {
+			'view' => $article->published || $principal->hasId($article->authorId),
+			'edit', 'delete' => $principal->hasId($article->authorId),
+			default => false,
+		};
+	}
+}
+```
+
+Metoda `decide()` dostane tři věci. `$principal` je uživatel, o kterém se rozhoduje (proč to není přímo `$user`, si vysvětlíme [za chvíli |#Principal: o kom se rozhoduje]). `$article` je **zdroj**, tedy to, k čemu chce přistoupit. A `$privilege` je **operace**, kterou s ním chce provést, třeba `view`, `edit` nebo `delete`.
+
+Všimněte si typů parametrů, říkáte jimi, o čem voter rozhoduje. Tenhle rozhoduje o článcích. Když se někdo zeptá na cokoliv jiného, třeba na úpravu komentáře, metoda se vůbec nezavolá a voter nechá odpověď na jiných.
+
+Hodnotou `true` operaci povolíte. A `false`? To znamená "já ji nepovoluji", což není totéž co "tohle nesmí nikdo". Rozdíl poznáte, [až bude voterů víc |#Jak se votery dohodnou].
+
+Metoda `hasId()` ověří, že uživatel je přihlášený a má dané ID. Publikovaný článek tedy uvidí každý, koncept jen jeho autor, a upravit nebo smazat článek smí také jen autor. Jiné operace voter díky větvi `default => false` nepovolí.
+
+Kolik konfigurace je potřeba, aby se Nette voteru začalo ptát? Stačí ho zaregistrovat jako [službu |dependency-injection:services]. Nette pozná, že implementuje rozhraní `Voter`, a nic dalšího nastavovat nemusíte:
 
 ```neon
 services:
-	- MyAuthorizator
+	- App\Model\ArticleVoter
 ```
 
-A následuje příklad použití. Pozor, tentokrát voláme metodu `Nette\Security\User::isAllowed()`, nikoliv autorizátor, takže tam není první parametr `$role`. Tato metoda volá `MyAuthorizator::isAllowed()` postupně pro všechny uživatelovy role a vrací true, pokud alespoň jedna z nich má povolení.
+Pokud služby registrujete automaticky pomocí sekce [search |dependency-injection:configuration#Search], nemusíte ani to. Voter Nette vytvoří až ve chvíli, kdy se ho poprvé na něco zeptá, takže smí záviset i na službách, které samy potřebují `User`. Jen voter vytvořený tovární metodou vzniká zároveň s objektem `User`.
+
+Používáte třídu `User` bez DI kontejneru? Pak voter předejte jejímu konstruktoru za [úložištěm |authentication#Úložiště přihlášeného uživatele] a [autentikátorem |authentication#Autentikátor], nebo ho přidejte metodou `addVoter()`:
 
 ```php
-if ($user->isAllowed('file')) { // může uživatel dělat cokoliv se zdrojem 'file'?
-	useFile();
-}
+$user = new Nette\Security\User($storage, $authenticator, new ArticleVoter);
 
-if ($user->isAllowed('file', 'delete')) { // může nad zdrojem 'file' provést 'delete'?
-	deleteFile();
-}
+// nebo
+$user = new Nette\Security\User($storage, $authenticator);
+$user->addVoter(new ArticleVoter);
 ```
 
-Oba parametry jsou volitelné, výchozí hodnota `null` má význam *cokoliv*.
+Pokud `$user` nemá žádný voter, metoda `isAllowed()` vyhodí výjimku `Nette\InvalidStateException`, místo aby potichu všechno zakázala.
 
+Jiné přehmaty se tak hlasitě neohlásí. Překlep v názvu zdroje či operace nebo zapomenutá registrace voteru (pokud jiné votery máte) prostě skončí jako `false`. Jak překlepům v názvech operací předejít, ukazuje sekce [#Enumy místo řetězců]. V režimu ladění vypíše panel uživatele v Tracy baru každou otázku položenou během požadavku i s hlasem každého voteru. Když dostanete `false`, které jste nečekali, podívejte se tam: uvidíte, na co přesně se kód ptal a jestli voter, na kterého spoléháte, vůbec hlasoval. Stejná data dostane i váš kód přes událost `$onDecided` objektu `User`, třeba pro logování: její callbacky obdrží principala, zdroj, operaci, hlasy a výsledek.
 
-Pravidla pro role a sekce webu
-------------------------------
-
-Vlastní autorizátor často ani psát nemusíte. Třeba do administrace smějí jen redaktoři, ať jde o jakoukoliv její stránku. Taková pravidla mezi rolemi a sekcemi webu se pohodlně zapisují do [ACL |acl], které je součástí Nette. Stačí je uvést v [konfiguraci |configuration]:
-
-```neon
-security:
-	roles:
-		guest:
-		registered: [guest]
-		editor: [registered]
-		admin: [registered]
-
-	resources:
-		backend:
-
-	rules:
-		allow:
-			- [editor, backend]
-```
-
-ACL pak slouží jako autorizátor, a tak se ptáte úplně stejně:
+A teď samotné ověření. V presenteru se ptáte objektu `$user`, ne voteru:
 
 ```php
-if (!$this->getUser()->isAllowed('backend')) {
-	$this->error('Forbidden', 403);
+public function actionEdit(int $id): void
+{
+	$article = $this->articleRepository->getById($id); // načte článek z databáze
+	if (!$this->getUser()->isAllowed($article, 'edit')) {
+		$this->error('Tento článek upravovat nemůžete.', 403);
+	}
+	// sem přijde příprava formuláře pro úpravu článku
 }
 ```
 
-Jak ACL funguje a co všechno umí, se dočtete v kapitole [ACL |acl].
+Stejně tak v šabloně, kde je proměnná `$user` k dispozici vždy. Odkaz na úpravu uvidí jen ten, kdo článek smí upravit:
+
+```latte
+<a n:if="$user->isAllowed($article, 'edit')" n:href="edit, $article->id">Upravit</a>
+```
+
+Všimněte si, že kód, který oprávnění ověřuje, vůbec neví, kdo a podle čeho o něm rozhoduje. Pravidla pro články jsou na jednom místě, v `ArticleVoter`.
+
+
+Jak se votery dohodnou
+----------------------
+
+Voterů bývá v aplikaci víc, každý pro svou oblast: jeden pro články, další pro komentáře, objednávky nebo fotky. O každé otázce rozhodnou ty, do jejichž oblasti patří, a ostatní se zdrží.
+
+Přidejme si administrátora, který smí s články a komentáři všechno:
+
+```php
+class AdminVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Article|Comment $entity, string $privilege): bool
+	{
+		return $principal->isInRole('admin');
+	}
+}
+```
+
+Zaregistrujete ho jako službu stejně jako `ArticleVoter`. Bez něj bychom museli podmínku `isInRole('admin')` připsat do každého voteru. Takhle `ArticleVoter` dál povoluje jen autorovi, `AdminVoter` povolí adminovi, a protože stačí jeden souhlas, admin smí upravit jakýkoliv článek.
+
+Proč `AdminVoter` články a komentáře vyjmenovává a nestačí mu typ `mixed`? Rozhodoval by pak o všem a všechno by také povolil: sekce jiného druhu uživatelů, třeba zákaznický účet, i operace, které by neměl provést nikdo, třeba smazání vlastního účtu.
+
+Někdy ale potřebujete opak: pravidlo, které nesmí přebít nikdo. Třeba zamčený článek nesmí upravit ani autor, ani admin. Takový zákaz vyslovíte tak, že místo `true` nebo `false` vrátíte `Vote::Forbid`. Doplníme ho do `ArticleVoter`:
+
+```php
+use Nette\Security\{Principal, TypedVoter, Vote, Voter};
+
+class ArticleVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Article $article, string $privilege): bool|Vote
+	{
+		if ($article->locked && $privilege === 'edit') {
+			return Vote::Forbid; // zamčený článek neupraví nikdo, ani admin
+		}
+
+		return match ($privilege) {
+			'view' => $article->published || $principal->hasId($article->authorId),
+			'edit', 'delete' => $principal->hasId($article->authorId),
+			default => false,
+		};
+	}
+}
+```
+
+Enum [api:Nette\Security\Vote] má tři případy a převádějí se na ně i obyčejné odpovědi: `true` znamená `Allow` (povoluji) a `false` znamená `Abstain` (zdržuji se, ať rozhodnou jiní). Výsledek se pak skládá podle jednoduchého pravidla:
+
+- když některý voter řekne `Forbid`, je zakázáno, ať ostatní říkají cokoliv
+- jinak stačí, aby jeden voter řekl `Allow`
+- když se všichni zdrží (`Abstain`), je zakázáno
+
+Na pořadí voterů nezáleží. A zakázat se dá jen úmyslně: `false` nikdy zákazem není, musíte napsat `Vote::Forbid`. Proto `ArticleVoter`, který povoluje jen autorovi, admina nezablokuje.
+
+Zamčený článek smí admin pořád smazat, protože `Forbid` platí jen pro operaci, pro kterou jste ho napsali.
+
+Má váš web pro administraci jediný účet, definovaný v [konfiguraci |configuration] pod `security: users:`? Pak kdo je přihlášený, je admin, a `isLoggedIn()` vám stačí. Chcete-li se přesto ptát přes `isAllowed()`, povolte přihlášenému případy vašeho [enumu `Access` |#Oprávnění bez konkrétního objektu], ale nic víc, aby otázka na cokoliv jiného nikdy nedostala tiché ano:
+
+```php
+protected function decide(Principal $principal, Access $access): bool
+{
+	return $principal->isLoggedIn();
+}
+```
+
+Proč ne podle role? Uživatel definovaný v `users:` bez `roles` má prázdný seznam rolí, role `authenticated` ze starších verzí už neexistuje a negované `isInRole('guest')` prozradí jen to, že uživatel nemá jednu konkrétní roli, nikoliv že je přihlášený.
+
+
+Principal: o kom se rozhoduje
+-----------------------------
+
+Možná vás napadlo, proč voter nedostává rovnou objekt `$user`. Má to dva dobré důvody.
+
+Prvním je bezpečnost. Kdyby voter porovnával autora článku s `$user->getId()`, mohl by návštěvník upravit článek, který žádného autora nemá, protože obě hodnoty by byly `null`. A druhým je, že se někdy rozhoduje i o člověku, který u počítače vůbec nesedí, třeba zda mu smíte článek poslat e-mailem.
+
+Voter proto dostává `Principal`, tedy uživatele tak, jak ho vidí autorizace. Identitu má jen tehdy, když je uživatel opravdu přihlášený, a nabízí právě to, co voter potřebuje:
+
+- `hasId($id)` ověří, že jde o přihlášeného uživatele s daným ID; pro návštěvníka vrací vždy `false`
+- `isLoggedIn()` prozradí, zda jde o přihlášeného uživatele, tedy zda má principal identitu
+- `isInRole($role)` a `getRoles()` pracují s efektivními rolemi, stejně jako u `$user`
+- `getIdentity()` vrací identitu přihlášeného uživatele i s jeho daty, u návštěvníka `null`
+- `isAllowed($resource, $privilege)` se zeptá všech voterů, k tomu se dostaneme v další kapitole
+
+Principal záměrně nemá metodu `getId()`. Vlastnictví ověřujete přes `hasId()`, a tak zmíněnou chybu nemůžete udělat, ani kdybyste na ni zapomněli myslet. Less code, more security.
+
+Pamatujte, že `hasId()` porovnává jen ID. Když jeden `User` obsluhuje dva druhy uživatelů, jejichž ID pocházejí z různých tabulek a mohou se překrývat, třeba zákazníky a zaměstnance, spojte vlastnictví s rolí: `$principal->isInRole('customer') && $principal->hasId($order->customerId)`.
+
+Principala aktuálního uživatele vám kdykoliv vrátí metoda `$user->getPrincipal()`.
+
+.[note]
+Metoda `hasId()` porovnává striktně, ID tedy musí mít stejný typ. `SimpleIdentity` převádí číselná ID na `int`, takže s ID z databáze to sedí; pokud máte vlastní identitu s ID v podobě řetězce, porovnávejte se stejným typem.
+
+
+Voter se může zeptat jiného
+---------------------------
+
+Komentáře mají svá pravidla: komentář smí vidět ten, kdo smí vidět článek, ke kterému patří, a upravit ho smí jen jeho autor. Komentář bude opět obyčejný objekt:
+
+```php
+class Comment
+{
+	public function __construct(
+		public Article $article,
+		public int $authorId,
+	) {
+	}
+}
+```
+
+Pravidla viditelnosti článků už máme v `ArticleVoter` a opisovat je nechceme. `CommentVoter` se proto zeptá principala, stejně jako se vy ptáte objektu `$user`:
+
+```php
+class CommentVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Comment $comment, string $privilege): bool
+	{
+		return match ($privilege) {
+			'view' => $principal->isAllowed($comment->article, 'view'),
+			'edit' => $principal->hasId($comment->authorId),
+			default => false,
+		};
+	}
+}
+```
+
+Principal se zeptá všech voterů, takže o viditelnosti článku rozhodnou `ArticleVoter` i `AdminVoter`, přesně jako kdyby se ptal přímo uživatel. Zaregistrujte i tento voter jako službu a máte hotovo.
+
+
+Oprávnění bez konkrétního objektu
+---------------------------------
+
+Smí uživatel vstoupit do administrace? Vidět reporty? Napsat nový článek? Tady není žádný objekt, na který byste se zeptali. Taková oprávnění proto sepište do enumu a jako zdroj předejte jeho případ. Operaci vynecháte:
+
+```php
+enum Access
+{
+	case Administration;
+	case Reports;
+	case ArticleWriting;
+}
+
+if ($user->isAllowed(Access::ArticleWriting)) {
+	// zobrazí odkaz na psaní nového článku
+}
+```
+
+O celém enumu rozhoduje jediný voter:
+
+```php
+class AccessVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Access $access): bool
+	{
+		return match ($access) {
+			Access::Administration => $principal->isInRole('admin'),
+			Access::Reports => $principal->isInRole('editor'),
+			Access::ArticleWriting => $principal->isInRole('registered'),
+		};
+	}
+}
+```
+
+Metodě `decide()` tu chybí parametr `$privilege`, a to je správně: voter pak rozhoduje jen o otázkách bez operace. Na `$user->isAllowed(Access::Reports, 'delete')`, otázku, jejíž smysl nikdo nikdy nedefinoval, se zdrží. Platí to i pro voter, který zakazuje pomocí `Vote::Forbid`: má-li zákaz platit pro každou operaci, přidejte mu parametr `mixed $privilege`. A protože `match` vyjmenovává všechny případy, statická analýza, třeba PHPStan, vás upozorní, když do enumu přidáte nový a ve voteru na něj zapomenete.
+
+Jiný voter, který takové oprávnění potřebuje, jeho pravidlo neopakuje a zeptá se `$principal->isAllowed(Access::Reports)`. Presenter nebo akce, které jsou pro něj vyhrazené, to řeknou atributem `#[Requires(allowed: Access::Administration)]`, viz [Jak používat atribut Requires |best-practices:attribute-requires#Oprávnění uživatele].
+
+
+Enumy místo řetězců
+-------------------
+
+Názvy rolí, operací i částí webu můžete psát jako obyčejné řetězce, jenže jak už víte, překlep v nich skončí tichým `false`. Případ enumu, který neexistuje, naproti tomu PHP ohlásí jako chybu. Enumy se vyplatí na třech místech:
+
+| Co enum vyjadřuje | Příklad
+|-----------------------------------------------------------------
+| **roli** uživatele | `$user->isInRole(Role::Admin)`
+| **operaci** s objektem | `$user->isAllowed($article, ArticlePrivilege::Edit)`
+| **oprávnění bez objektu**, třeba vstup do části webu | `$user->isAllowed(Access::Reports)`
+
+**Role** jsme do enumu sepsali už [na začátku |#Role]. Jeho případy musí mít řetězcové hodnoty, protože role je název a hodnota říká jaký. Ve voteru se na ni zeptáte `$principal->isInRole(Role::Admin)`.
+
+**Oprávnění bez objektu** už v enumu `Access` máme z předchozí sekce. Zbývají **operace**. Sepište je do enumu, pro každý druh objektu zvlášť, a ptejte se jeho případy. Hodnoty nepotřebují, voter dostane přímo případ:
+
+```php
+enum ArticlePrivilege
+{
+	case View;
+	case Edit;
+	case Delete;
+}
+
+if ($user->isAllowed($article, ArticlePrivilege::Edit)) {
+	// zobrazí odkaz na úpravu článku
+}
+```
+
+Ve voteru stačí změnit typ operace a v `match` psát případy:
+
+```php
+class ArticleVoter implements Voter
+{
+	use TypedVoter;
+
+	protected function decide(Principal $principal, Article $article, ArticlePrivilege $privilege): bool|Vote
+	{
+		if ($article->locked && $privilege === ArticlePrivilege::Edit) {
+			return Vote::Forbid; // zamčený článek neupraví nikdo, ani admin
+		}
+
+		return match ($privilege) {
+			ArticlePrivilege::View => $article->published || $principal->hasId($article->authorId),
+			ArticlePrivilege::Edit, ArticlePrivilege::Delete => $principal->hasId($article->authorId),
+		};
+	}
+}
+```
+
+V `$privilege` může být už jen některý z případů `ArticlePrivilege`, takže `match` nepotřebuje větev `default` a jeho úplnost opět pohlídá statická analýza.
+
+Co tím získáte? Překlep v názvu případu, třeba `ArticlePrivilege::Edti`, PHP ohlásí jako chybu, jakmile na něj kód narazí, a statická analýza ještě dřív. Tiché zamítnutí z něj vzniknout nemůže. Neprojde ani záměna: u případu jiného enumu, třeba `CommentPrivilege::Edit`, se voter zdrží.
+
+Platíte za to delším zápisem v šablonách, kde enum píšete celým jménem i se jmenným prostorem: `$user->isAllowed($article, App\Model\ArticlePrivilege::Edit)`.
+
+Pro voter jsou název `'edit'` a případ `ArticlePrivilege::Edit` dvě různé věci: u otázky s názvem se tento voter zdrží. Zvolte proto pro každý druh věcí jeden způsob a držte se ho všude: v presenterech, v šablonách i ve voterech, které se ptají jiných voterů, jako `CommentVoter`. Příklady ve zbytku stránky zůstávají u názvů.
+
+Řetězcové hodnoty dejte operacím jen tehdy, když na ně mají platit i pravidla [ACL |#Kdy použít ACL]. V nich jsou operace zapsané názvem, takže ACL porovná hodnotu případu: `case Edit = 'edit'` se řídí pravidly pro `edit`.
+
+Kdy tedy sáhnout po čem?
+
+- **Jde o nějakou věc?** Ptejte se na objekt a operací z enumu řekněte, co s ním chcete udělat.
+- **Oprávnění platí samo o sobě,** bez jakéhokoliv objektu? Použijte jako zdroj případ enumu `Access`.
+- **Věc teprve vznikne?** Ptejte se na jejího rodiče, třeba na nové téma ve fóru pomocí `$user->isAllowed($board, BoardPrivilege::Post)`. Kde rodič není, jde o samostatné oprávnění, tedy zase případ `Access`.
+
+Jako zdroj poslouží i název třídy, třeba `Article::class`. Voter ho ale dostane jako řetězec, takže na něj musíte napsat jiný než na samotné články, s typem `string`.
+
+U odkazu se ptejte na totéž, co kontroluje stránka, na kterou vede. Jinak uživateli nabídnete odkaz, který ho pak odmítne.
+
+Jeden enum může sdílet i víc voterů, třeba společný `Privilege` s případy `View`, `Edit` a `Delete` pro články i komentáře. Každý voter pak odpovídá jen za ty případy, které u jeho zdroje dávají smysl. Ostatní v `match` vyjmenujte výslovně s `false`, třeba `Privilege::Delete => false`, místo větve `default`: když do enumu přidáte nový případ, statická analýza vám ukáže každý voter, který o něm musí rozhodnout.
+
+
+Voter, který se týká všeho
+--------------------------
+
+Trait `TypedVoter` je jen zkratka. Samo rozhraní [api:Nette\Security\Voter] má metodu `vote()`, které se Nette ptá na každý zdroj a každou operaci a která vrací vždy hlas. Napište ji sami, když se voter nemá omezovat na určitý druh věcí. Třeba zablokovaný uživatel nesmí vůbec nic:
+
+```php
+class BannedVoter implements Voter
+{
+	public function vote(Principal $principal, mixed $resource, string|\UnitEnum|null $privilege): Vote
+	{
+		return $principal->isInRole('banned') ? Vote::Forbid : Vote::Abstain;
+	}
+}
+```
+
+Povolovat takhle ale nic nezkoušejte bez podmínky na zdroj i operaci. Hlas `Vote::Allow` by platil opravdu pro všechno.
+
+.[note]
+Zablokovaného uživatele, který nesmí vůbec nic, můžete řešit v [autentizaci |authentication#Úložiště přihlášeného uživatele]: když metoda `wakeupIdentity()` vrátí `null`, Nette ho odhlásí a pro votery je to obyčejný návštěvník. To ale platí jen pro jeho vlastní návštěvu webu. Pokud má zákaz platit i při [rozhodování za někoho jiného |#Rozhodování za někoho jiného], potřebujete voter.
+
+
+Rozhodování za někoho jiného
+----------------------------
+
+Někdy se potřebujete zeptat na oprávnění jiného uživatele, než který právě prohlíží web. Třeba když rozesíláte upozornění na nový článek a chcete ho poslat jen těm, kdo ho smějí číst. K tomu slouží metoda `createPrincipal()`, kterou zavoláte v libovolné službě, která si nechala předat `Nette\Security\User`:
+
+```php
+foreach ($this->subscriberRepository->getIdentities() as $identity) { // identity všech odběratelů
+	if ($this->user->createPrincipal($identity)->isAllowed($article, 'view')) {
+		// pošle odběrateli e-mail o novém článku
+	}
+}
+```
+
+Principal se zeptá stejných voterů jako `$user`, ale přihlášení aktuálního uživatele nijak neovlivní. Identitu vezme přesně tak, jak mu ji předáte: nevolá pro ni metodu autentikátoru `wakeupIdentity()` a nic neukládá. Načtěte ji proto z databáze v aktuální podobě, s aktuálními rolemi. A protože principal může být někdo jiný než návštěvník aktuálního požadavku, voter nesmí číst nic, co patří k tomuto požadavku a jeho uživateli, třeba session; co je pro všechny stejné, třeba konfigurace webu, je v pořádku.
+
+Místo identity můžete předat `null` a zeptat se, co smí anonymní návštěvník. Hodí se to třeba při generování RSS nebo sitemapy, kam patří jen články, které uvidí každý:
+
+```php
+$visitor = $this->user->createPrincipal(null);
+if ($visitor->isAllowed($article, 'view')) {
+	// přidá článek do RSS
+}
+```
+
+Voter rozhoduje vždy o jednom objektu a tyto příklady se ptají na jediný článek. Když ale procházíte velké množství záznamů, třeba ve výpisech, RSS, sitemapě nebo při upozorněních pro tisíce uživatelů, ptát se na každý řádek zvlášť je pomalé. Filtrujte raději přímo v databázovém dotazu, třeba vyberte jen publikované články, a dbejte, aby podmínka v dotazu odpovídala tomu, co říká voter.
+
+
+Testování voterů
+----------------
+
+Voter je obyčejná třída, která nepotřebuje session ani přihlášení, a proto se snadno testuje. Principala si vytvoříte sami: prvním argumentem je identita přihlášeného uživatele (nebo `null` pro návštěvníka), druhým jeho role (když je vynecháte, použijí se role identity) a třetím votery, kterých se má ptát. Příklad používá [Nette Tester |tester:]:
+
+```php
+use Nette\Security\{Principal, SimpleIdentity, Vote};
+use Tester\Assert;
+
+$voters = [new ArticleVoter, new CommentVoter];
+$draft = new Article(id: 1, authorId: 1);
+
+$author = new Principal(new SimpleIdentity(1), ['registered'], $voters);
+Assert::true($author->isAllowed($draft, 'edit'));
+
+$guest = new Principal(null, ['guest'], $voters);
+Assert::false($guest->isAllowed($draft, 'edit'));
+Assert::false($guest->isAllowed(new Comment($draft, authorId: 2), 'view'));
+```
+
+Chcete-li si ověřit, jak hlasoval jeden konkrétní voter, třeba že úpravu zamčeného článku opravdu zakázal, zavolejte jeho metodu `vote()`:
+
+```php
+$locked = new Article(id: 2, authorId: 1, locked: true);
+Assert::same(Vote::Forbid, (new ArticleVoter)->vote($author, $locked, 'edit'));
+```
+
+Že jsou voteři zaregistrovaní v kontejneru a spolupracují jako v aplikaci, ověříte principalem, kterého vytvoří `$user->createPrincipal()` uživatele z kontejneru. Testu presenteru s přihlášeným uživatelem pak stačí přihlášení uchované v paměti, které v testovací konfiguraci zapnete pomocí `security: authentication: storage: memory`.
+
+
+Kdy použít ACL
+--------------
+
+Nette má i starší způsob, jak řídit přístup: [ACL |acl], tabulku pravidel, co která role smí. Konkrétní článek v ní ale není, takže nerozhodne třeba o tom, jestli ho smí upravit jeho autor. V nové aplikaci proto pište votery.
+
+ACL je dnes jedním z voterů, plně podporovaným, a hodí se ve dvou případech:
+
+- vaše aplikace ho už používá
+- role si skládá správce webu: jedna dědí od druhé, mají výjimky a pravidla jsou uložená v databázi
+
+Podrobněji to rozebírá sekce [ACL, nebo votery? |acl#ACL, nebo votery?] v kapitole o ACL.
+
+.[note]
+Zeptáte-li se bez operace, třeba `$user->isAllowed('poll')`, váš voter se dozví jen to, že jste žádnou neuvedli. ACL to bere jako otázku na všechny operace s anketami.
+
+.[note]
+Vlastní autorizátor implementující `Nette\Security\Authorizator`, který rozhoduje podle rolí, funguje dál, ale je zastaralý; přepište ho proto na voter, jak ukazuje [upgrade na verzi 4.0 |upgrading#Autorizace].
 
 {{maintitle: Autorizace v PHP s Nette: role a ověřování oprávnění}}
-{{description: Smí tenhle uživatel mazat soubory? V Nette na to stačí jedno volání isAllowed(). Pravidla napíšete do vlastního autorizátoru nebo použijete vestavěné ACL.}}
+{{description: Smí tenhle uživatel upravit článek? V Nette na to stačí jedno volání isAllowed(). Pravidla píšete do malých tříd, voterů, které se snadno testují.}}

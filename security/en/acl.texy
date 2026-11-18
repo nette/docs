@@ -2,11 +2,42 @@ ACL: Roles, Resources and Rules
 *******************************
 
 .[perex]
-Do you need to control access by user roles and parts of your website? Say, who may vote in polls, who may comment and who may manage articles? The [api:Nette\Security\Permission] class lets you write these rules down clearly in one place, including the inheritance of roles and resources.
+The ACL (Access Control List) is a table of rules that shows at a glance what each role may do. Nette evaluates it for you, even when roles inherit from each other and have exceptions. But before you start building it, consider whether [voters |authorization] wouldn't suit you better: small classes in which you write the rules in PHP.
 
 → [Installation and requirements |@home#Installation]
 
-The ACL (Access Control List) is the [authorizer |authorization#Authorizer] that comes with Nette: when you ask `$user->isAllowed('poll', 'vote')`, the `$user` object goes through the user's roles, asks the ACL about each one and allows it if at least one of them may. It fits wherever roles and the names of parts of the site decide.
+
+ACL or Voters?
+--------------
+
+Both answer the same question: may the user do what they are trying to do? They differ in what they know about the user and about the thing in question.
+
+The ACL looks only at roles. It knows that a registered user may comment and that an editor may edit articles. But may a registered user edit an article they wrote themselves? The table of roles can't tell you, because there is no particular article in it. A voter, on the other hand, gets both the logged-in user and the article, so it can check who the author is.
+
+So a voter can do everything the ACL can, and it decides about particular objects as well. Since version 4.0, all authorization in Nette is built on voters, and that is why **you should go for them in a new application**. The ACL is the older way, and today it works as one of the voters, except that you don't have to write it, because it comes with Nette.
+
+We still fully support it, and in two situations it is the right choice:
+
+- **You already use it.** It keeps working and there is no reason to rewrite it. When you need to decide about particular objects, you add a voter next to it.
+- **The administrator of the site puts the roles together.** They create them in the administration, derive one from another and add an exception, such as "everything an editor may, except deleting". The rules are then not in the code but in a database. In a voter, you would have to work out the inheritance and the exceptions yourself; the ACL does it for you.
+
+If you know the roles and their rights in advance, write them in a voter instead, even if it is only about who may enter which part of the site. This is the method of such a voter, where `Access` and `Role` are [enums |authorization#Enums Instead of Strings] with the parts of the site and with the roles:
+
+```php
+protected function decide(Principal $principal, Access $access): bool
+{
+	return match ($access) {
+		Access::Administration => $principal->isInRole(Role::Admin),
+		Access::Reports => $principal->isInRole(Role::Editor),
+	};
+}
+```
+
+When you mistype the name of a case, PHP reports an error. A typo in a question for the ACL ends in a silent denial.
+
+You can use the ACL and voters together: the ACL lets editors manage polls and your voter lets an author edit their article. You always ask in the same way, with the `$user->isAllowed()` method.
+
+Have you decided on the ACL? Then let's see how to build the table of rules.
 
 
 Roles and Resources
@@ -68,6 +99,22 @@ What if we want to **prevent** someone from accessing a certain resource?
 $acl->deny('admin', 'poll', 'edit');
 ```
 
+It doesn't matter that a moment ago we let the administrator edit anything. When a role has several rules, the one for the more specific resource decides, here the rule for polls.
+
+A rule of a role also takes precedence over everything the role has inherited. If we wrote `$acl->deny('admin', 'comment', 'add')`, the administrator could not comment, even though registered users, from whom they inherit, can.
+
+Do you want to deny something to absolutely everyone, whatever their role? Use `$acl::All` instead of the role:
+
+```php
+// nobody may edit polls
+$acl->deny($acl::All, 'poll', 'edit');
+```
+
+Then not even the administrator, who may edit anything, succeeds, nor does a user without any role. The only exception would be a role you explicitly allowed to edit polls.
+
+.[note]
+Are you putting the rules together from a database, for example? When no privilege is selected, don't add the rule at all. The ACL refuses an empty array of privileges with an exception; all privileges are expressed by `null`.
+
 Now that we have created the set of rules, we can simply pose authorization queries:
 
 ```php
@@ -100,7 +147,7 @@ $acl->isAllowed('admin', 'poll', 'edit'); // false
 $acl->isAllowed('admin', 'comment', 'edit'); // true
 ```
 
-In an application, however, you don't ask the ACL directly like this. You just call `$user->isAllowed('poll', 'vote')` and the `$user` object asks the ACL about all the roles of the logged-in user for you.
+In an application, however, you don't ask the ACL directly like this. You just call `$user->isAllowed('poll', 'vote')` and the ACL checks all the roles of the current user for you, see [#ACL as a Voter].
 
 
 Conditions in Rules
@@ -116,7 +163,7 @@ $assertion = function (Permission $acl, ?string $role, ?string $resource, ?strin
 $acl->allow('registered', 'comment', null, $assertion);
 ```
 
-The callback receives the role and resource of the rule it belongs to. When the rule applies through inheritance, these are ancestors of what you are asking about. What you are asking about is revealed by the `getQueriedRole()` and `getQueriedResource()` methods:
+The callback receives the role, resource and privilege of the rule it belongs to. When the rule applies through inheritance, the role and resource are ancestors of what you are asking about, and with a rule for all privileges, `$privilege` is always `null`. What you are asking about is revealed by the `getQueriedRole()`, `getQueriedResource()` and `getQueriedPrivilege()` methods:
 
 ```php
 $acl->addResource('perex', 'article');
@@ -125,56 +172,14 @@ $assertion = function (Permission $acl, ?string $role, ?string $resource, ?strin
 	// for the query isAllowed('registered', 'perex', 'view') it gets $role = 'guest' and $resource = 'article'
 	$queriedRole = $acl->getQueriedRole(); // 'registered'
 	$queriedResource = $acl->getQueriedResource(); // 'perex'
+	$queriedPrivilege = $acl->getQueriedPrivilege(); // 'view', or null for a query without a privilege
 	return /* ... */;
 };
 
 $acl->allow('guest', 'article', 'view', $assertion);
 ```
 
-But how to handle a situation where the names of roles and resources alone are not enough and we would like to define that, for example, the role `registered` can edit the resource `article` only if they are its author? We will use objects instead of strings; the role will be an object [api:Nette\Security\Role] and the resource an object [api:Nette\Security\Resource]. Their `getRoleId()` and `getResourceId()` methods will return the original strings:
-
-```php
-class Registered implements Nette\Security\Role
-{
-	public $id;
-
-	public function getRoleId(): string
-	{
-		return 'registered';
-	}
-}
-
-
-class Article implements Nette\Security\Resource
-{
-	public $authorId;
-
-	public function getResourceId(): string
-	{
-		return 'article';
-	}
-}
-```
-
-And now we create the rule:
-
-```php
-$assertion = function (Permission $acl, ?string $role, ?string $resource, ?string $privilege): bool {
-	$role = $acl->getQueriedRole(); // Registered object
-	$resource = $acl->getQueriedResource(); // Article object
-	return $role->id === $resource->authorId;
-};
-
-$acl->allow('registered', 'article', 'edit', $assertion);
-```
-
-And the ACL query is performed by passing objects:
-
-```php
-$role = new Registered(/* ... */);
-$article = new Article(/* ... */);
-$acl->isAllowed($role, $article, 'edit');
-```
+The callback works only with the names of roles and resources. If you want to decide by particular data, such as an article that only its author may edit, write a [voter |authorization#May This User Edit This Article?]: it gets the user and the article directly.
 
 
 Inheriting from Multiple Roles
@@ -204,10 +209,47 @@ $acl->isAllowed('mary', 'backend'); // true
 Roles and resources can also be removed (`removeRole()`, `removeResource()`), and rules can also be reverted (`removeAllow()`, `removeDeny()`). The array of all direct parent roles is returned by `getRoleParents()`. Whether two entities inherit from each other is returned by `roleInheritsFrom()` and `resourceInheritsFrom()`. The existence of a role or resource is checked by `hasRole()` and `hasResource()`, the lists of all registered roles and resources are returned by `getRoles()` and `getResources()`, and everything can be wiped with `removeAllRoles()` and `removeAllResources()`.
 
 
+ACL as a Voter
+--------------
+
+When you call `$user->isAllowed()`, the ACL goes through the roles of the current user and votes like any other [voter |authorization#How Voters Reach a Decision]:
+
+- `Allow` if at least one of the roles is allowed,
+- `Forbid` if none is allowed and an explicit `deny()` rule stopped one of them, so the rule `deny('admin', 'poll', 'edit')` holds even when another voter allows it,
+- `Abstain` if only the initial "nobody can do anything" applies, so the decision is left to the other voters,
+- `Abstain` also for a role or a resource it doesn't know, so it doesn't get in the way of the other voters. The exceptions are prohibitions for all roles and for all resources, which hold even there: `deny('banned')` thus forbids also editing an article object.
+
+So an unknown role or resource is not an error. A question about an article object, such as `$user->isAllowed($article, 'edit')`, is thus decided by other voters, even though the ACL doesn't know such a resource. The privilege may also be a case of an [enum |authorization#Enums Instead of Strings] backed by strings, whose value the ACL takes as the name; for a case of any other enum, it abstains.
+
+.[warning]
+That is also why even a typo in a resource name, such as `$user->isAllowed('artcle')`, throws no exception: the ACL abstains and the query usually ends in a silent denial. Only a direct query `$acl->isAllowed()` throws an exception.
+
+If you want the rules for the resource `article` to apply to an article object too, let its class implement the [api:Nette\Security\Resource] interface. Its `getResourceId()` method returns the name of the resource:
+
+```php
+class Article implements Nette\Security\Resource
+{
+	public function getResourceId(): string
+	{
+		return 'article';
+	}
+}
+```
+
+Then `$user->isAllowed($article, 'view')` evaluates the rules for the resource `article`, prohibitions included. Deciding by the data of the article, such as its author, belongs in a voter, though.
+
+
 Adding as a Service
 -------------------
 
-The simplest way is to write the roles, resources and rules in the [configuration]. If you want to build the ACL in PHP, write a factory for it:
+You write an ACL with fixed rules in the [configuration] and there is nothing more to do.
+
+When the roles and rules are set by the administrator of the site, they will be in a database, for example in two tables:
+
+- `role` holds the name of a role (`name`) and the name of the role it inherits from (`parent`)
+- `permission` holds one rule in each row: which role (`role`), resource (`resource`) and privilege (`privilege`) it concerns and whether it allows or denies (`allowed`); `NULL` instead of the privilege means all of them
+
+The ACL is built from them by a factory, that is, a method that creates it and returns it:
 
 ```php
 namespace App\Model;
@@ -216,23 +258,45 @@ use Nette;
 
 class AuthorizatorFactory
 {
-	public static function create(): Nette\Security\Permission
+	public static function create(Nette\Database\Explorer $database): Nette\Security\Permission
 	{
 		$acl = new Nette\Security\Permission;
-		$acl->addRole(/* ... */);
-		$acl->addResource(/* ... */);
-		$acl->allow(/* ... */);
+
+		$acl->addRole('guest');
+		foreach ($database->table('role')->order('id') as $row) { // roles created by the administrator
+			$acl->addRole($row->name, $row->parent ?? 'guest');
+		}
+
+		foreach (['article', 'comment', 'poll'] as $resource) { // the application knows the resources
+			$acl->addResource($resource);
+		}
+
+		foreach ($database->table('permission') as $row) { // what each role may do
+			if ($row->allowed) {
+				$acl->allow($row->role, $row->resource, $row->privilege);
+			} else {
+				$acl->deny($row->role, $row->resource, $row->privilege);
+			}
+		}
+
 		return $acl;
 	}
 }
 ```
 
-And add it to the configuration. The `$user` object then uses the resulting ACL as its authorizer:
+We load the roles by `id`, that is, in the order in which they were created, because a parent must be in the ACL before the role that inherits from it. The resources are not in the database: it is your code that asks about them, so you know them in advance.
+
+.[note]
+If the administrator may change the parent of a role later, sorting by `id` is not enough. Then sort the roles so that each one follows its parent.
+
+Register the factory in the configuration. Nette passes the database connection to it by itself, and because the ACL is a voter, the `$user` object starts asking it right away:
 
 ```neon
 services:
 	- App\Model\AuthorizatorFactory::create
 ```
+
+Wherever you need the ACL itself, for example to list its roles, have the `Nette\Security\Permission` service passed to you.
 
 In presenters, you can then verify permissions, for example, in the `startup()` method:
 
@@ -240,11 +304,11 @@ In presenters, you can then verify permissions, for example, in the `startup()` 
 protected function startup()
 {
 	parent::startup();
-	if (!$this->getUser()->isAllowed('backend')) {
+	if (!$this->getUser()->isAllowed('poll', 'edit')) {
 		$this->error('Forbidden', 403);
 	}
 }
 ```
 
 {{maintitle: PHP ACL with Nette: Roles, Resources and Rules}}
-{{description: Control access by user role and section of your site. The Permission class keeps roles, resources and rules in one place, including inheritance between roles.}}
+{{description: Let the administrator of your site set what each role may do. The Permission class keeps roles, resources and rules in one place, including inheritance.}}

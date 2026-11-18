@@ -34,6 +34,11 @@ This is how you log out the user:
 $user->logout();
 ```
 
+Nette thereby forgets the user, including their [identity |#Identity], that is, the data it keeps about them.
+
+.[warning]
+**In version 3.x it is different:** there, the methods `getIdentity()` and `getId()` return the previous user even after a logout and after the login expires. So always check `isLoggedIn()` as well, otherwise you let in a logged-out user. See [Identity in version 3.x |https://doc.nette.org/en/security/authentication/3.x#toc-identity].
+
 And to find out if the user is logged in:
 
 ```php
@@ -42,13 +47,16 @@ echo $user->isLoggedIn() ? 'yes' : 'no';
 
 Very simple, isn't it? And Nette takes care of all the security aspects for you.
 
-In presenters, you can verify login in the `startup()` method and redirect non-logged-in users to the login page.
+A presenter is reserved for logged-in users by the attribute `#[Requires(loggedIn: true)]`, see [How to Use the Requires Attribute |best-practices:attribute-requires#Logged-in User]. In the `denyAccess()` method, you can redirect the others to the login page.
 
 ```php
-protected function startup()
+use Nette\Application\Attributes\Requires;
+
+#[Requires(loggedIn: true)]
+class AdminPresenter extends Nette\Application\UI\Presenter
 {
-	parent::startup();
-	if (!$this->getUser()->isLoggedIn()) {
+	public function denyAccess(): never
+	{
 		$this->redirect('Sign:in');
 	}
 }
@@ -84,7 +92,7 @@ security:
 		kathy: 'evenmoresecretpassword'
 ```
 
-Instead of plain-text passwords, you can also enter their [hashes |passwords]; see [configuration |configuration]. .{data-version:3.2.6}
+Instead of plain-text passwords, you can also enter their [hashes |passwords]; see [configuration |configuration].
 
 This solution is more suitable for testing purposes. We will show you how to create an authenticator that verifies login credentials against a database table.
 
@@ -164,14 +172,30 @@ $user->getIdentity()->getRoles();
 $user->getIdentity()->name;
 ```
 
-What's important is that when logging out using `$user->logout()`, **the identity is not deleted** and it is still available. So, even if a user has an identity, they do not have to be logged in. If we want to delete the identity explicitly, we log the user out by calling `logout(true)`.
+Reading data that the authenticator did not pass throws `Nette\MemberAccessException`, so a typo in the name doesn't go unnoticed.
 
-Thanks to this, you can still assume which user is at the computer and, for example, display personalized offers in an e-shop, but you can only display their personal information after they log in.
+**The identity belongs to the logged-in user.** Once they log out or their login expires, the methods `getIdentity()` and `getId()` return `null`.
 
-.{data-version:3.2.4}
-Besides clearing the identity per call with `logout(true)`, you can disable its retention entirely using the `$persistIdentity` property. When set to `false`, the identity is discarded on every logout and on expiration, so `getIdentity()` then returns `null`. Keeping the identity also depends on the storage: the cookie storage cannot retain it after logout, because it always deletes the cookie.
+.[warning]
+**In version 3.x it is different:** there, the methods `getIdentity()` and `getId()` return the previous user even after a logout and after the login expires. So always check `isLoggedIn()` as well, otherwise you let in a logged-out user. See [Identity in version 3.x |https://doc.nette.org/en/security/authentication/3.x#toc-identity].
 
-An identity is an object implementing the [api:Nette\Security\IIdentity] interface. The default implementation is [api:Nette\Security\SimpleIdentity]. And as mentioned, it is maintained in the session, so if, for example, we change the role of one of the logged-in users, the old data will remain in their identity until they log in again.
+Do you need to find out whether the user may, for example, edit an article because they wrote it? That is decided by a [voter |authorization#May This User Edit This Article?], and you just ask:
+
+```php
+if ($user->isAllowed($article, 'edit')) {
+	// the user may edit the article
+}
+```
+
+Don't compare the author of the article with `$user->getId()` yourself. For an article without an author, a visitor would come out as its owner, because `null` equals `null`.
+
+To find out whose login has just expired, call `$user->getExpiredId()`. It returns only their ID, no roles or data, because they are no longer logged in. With the cookie storage, it always returns `null`.
+
+An identity is an object implementing the [api:Nette\Security\IIdentity] interface with the methods `getId()`, `getRoles()` and `getData()`. The default implementation is [api:Nette\Security\SimpleIdentity]. And as mentioned, it is maintained in the session, so if, for example, we change the role of one of the logged-in users, the old data will remain in their identity until they log in again.
+
+If you write your own identity, it must have the `getData()` method, although Nette itself never calls it; an identity that carries its data otherwise, for example as a database row, may return an empty array. The `getId()` method may declare a narrower return type, such as `int`.
+
+Whatever identity you use, never put a password hash or other secrets into it: it usually ends up in the session, and the Tracy bar shows it.
 
 
 Storage for Logged-in User
@@ -179,9 +203,9 @@ Storage for Logged-in User
 
 The two basic pieces of information about the user, namely whether they are logged in and their [#identity], are usually transmitted in the session, which can be changed. An object implementing the `Nette\Security\UserStorage` interface is responsible for storing this information. Two standard implementations are available: `Nette\Bridges\SecurityHttp\SessionStorage`, which transmits data in the session, and `CookieStorage`, which transmits data in a cookie. You can choose the storage and configure it very conveniently in the [security › authentication |configuration#User Storage] configuration.
 
-Furthermore, you can influence how exactly the identity saving (*sleep*) and restoring (*wakeup*) will proceed. All that is needed is for the authenticator to implement the `Nette\Security\IdentityHandler` interface. The `sleepIdentity()` method is called before the identity is written to storage, and `wakeupIdentity()` after it's read. These methods can modify the identity content, or replace it with a new object that they return. The `wakeupIdentity()` method can even return `null`, which logs the user out. The interface also declares the `getGuestIdentity()` method, see [#Guest Identity].
+Furthermore, you can influence how exactly the identity saving (*sleep*) and restoring (*wakeup*) will proceed. All that is needed is for the authenticator to implement the `Nette\Security\IdentityHandler` interface. The `sleepIdentity()` method is called before the identity is written to storage, and `wakeupIdentity()` after it's read. These methods can modify the identity content, or replace it with a new object that they return. The `wakeupIdentity()` method can even return `null`, which logs the user out.
 
-As an example, let's show a solution to the frequent question of how to update roles in the identity right after loading from the session. In the `wakeupIdentity()` method, we pass the current roles, e.g., from a database, into the identity:
+As an example, let's show a solution to the frequent question of how to update roles in the identity right after loading from the session. In the `wakeupIdentity()` method, we create the identity again with the current roles, e.g., from a database:
 
 ```php
 final class Authenticator implements
@@ -196,24 +220,19 @@ final class Authenticator implements
 
 	public function wakeupIdentity(IIdentity $identity): ?IIdentity
 	{
-		// update roles in the identity
+		// the same identity with the current roles
 		$userId = $identity->getId();
-		$identity->setRoles($this->facade->getUserRoles($userId));
-		return $identity;
+		$roles = $this->facade->getUserRoles($userId);
+		return new SimpleIdentity($userId, $roles, $identity->getData());
 	}
-
-	public function getGuestIdentity(): ?IIdentity
-	{
-		// no guest identity is used here
-		return null;
-	}
+}
 ```
 
-Now let's return to storage based on cookies. It allows you to create a website where users can log in while not needing sessions. Thus, it does not need to write to the disk. This is how the website you are currently reading works, including the forum. In this case, the implementation of `IdentityHandler` is a necessity. We will only store a random token representing the logged-in user in the cookie.
+Now let's return to storage based on cookies. It allows you to create a website where users can log in while not needing sessions. Thus, it does not need to write to the disk. This is how the website you are currently reading works, including the forum. In this case, the implementation of `IdentityHandler` is a necessity. We will only store a random token representing the logged-in user in the cookie. The storage gives the token back as a [api:Nette\Security\TokenIdentity] object, and it is up to `wakeupIdentity()` to verify it and exchange it for the real identity. If the authenticator does not implement `IdentityHandler`, the `User` object throws `Nette\InvalidStateException` instead of trusting a value sent by the browser.
 
 First, set the required storage in the configuration using `security › authentication › storage: cookie`.
 
-In the database, create the `authtoken` column, where each user will have a [completely random, unique, and unguessable |utils:random] string of sufficient length (at least 13 characters). The `CookieStorage` transmits only the value `$identity->getId()` in the cookie, so in `sleepIdentity()`, we replace the original identity with a proxy identity containing the `authtoken` in the ID. Conversely, in the `wakeupIdentity()` method, we read the entire identity from the database based on the authtoken:
+In the database, create the `authtoken` column, where each user will have a [completely random, unique, and unguessable |utils:random] string of sufficient length (at least 13 characters). The `CookieStorage` transmits only the value `$identity->getId()` in the cookie, so in `sleepIdentity()`, we replace the original identity with a `TokenIdentity` carrying the `authtoken`, the same kind of object the storage gives back on the next request. Conversely, in the `wakeupIdentity()` method, we read the entire identity from the database based on the authtoken:
 
 ```php
 final class Authenticator implements
@@ -224,47 +243,28 @@ final class Authenticator implements
 		$row = $this->db->fetch('SELECT * FROM user WHERE username = ?', $username);
 		// verify password
 		// ...
-		// return the identity with all data from the database
-		return new SimpleIdentity($row->id, null, (array) $row);
+		// return the identity with the data we need, never the password hash
+		return new SimpleIdentity($row->id, null, ['name' => $row->name, 'authtoken' => $row->authtoken]);
 	}
 
-	public function sleepIdentity(IIdentity $identity): SimpleIdentity
+	public function sleepIdentity(IIdentity $identity): IIdentity
 	{
-		// return a proxy identity where the ID contains the authtoken
-		return new SimpleIdentity($identity->authtoken);
+		// return an identity carrying only the authtoken
+		return new Nette\Security\TokenIdentity($identity->authtoken);
 	}
 
 	public function wakeupIdentity(IIdentity $identity): ?SimpleIdentity
 	{
-		// replace the proxy identity with the full identity, as in authenticate()
+		// replace the token identity with the full identity, as in authenticate()
 		$row = $this->db->fetch('SELECT * FROM user WHERE authtoken = ?', $identity->getId());
 		return $row
-			? new SimpleIdentity($row->id, null, (array) $row)
+			? new SimpleIdentity($row->id, null, ['name' => $row->name, 'authtoken' => $row->authtoken])
 			: null;
 	}
-
-	public function getGuestIdentity(): ?IIdentity
-	{
-		// no guest identity is used here
-		return null;
-	}
 }
 ```
 
-
-Guest Identity .{data-version:3.2.4}
-====================================
-
-Sometimes it is handy for visitors who are not logged in to have an identity too, for example to give them a default set of roles or some data. If the authenticator implements `IdentityHandler`, it can supply one through the `getGuestIdentity()` method, which is used whenever nobody is logged in. Then `getIdentity()`, `getId()` and `getRoles()` fall back to it, so guests can have their own roles instead of just the plain `guest` role. Return `null` if you don't want a guest identity.
-
-```php
-public function getGuestIdentity(): ?IIdentity
-{
-	return new SimpleIdentity('guest', ['guest'], ['name' => 'Guest']);
-}
-```
-
-The guest identity is never saved to storage, and logging in always replaces it.
+Logging out deletes the cookie only in the browser, the token in the database remains valid. Therefore generate a new `authtoken` for the user when they log out and when they change their password, so that nobody can use the old one. It also logs them out on all other devices. Keep track of how long the token is valid in the database too, the expiration of the cookie is only an instruction for the browser.
 
 
 Multiple Independent Logins
@@ -286,12 +286,9 @@ public function checkRequirements($element): void
 }
 ```
 
-If you switch the namespace during a single request (after the authentication state has already been read), the `User` object still holds the state cached from the previous namespace. In that case, call `refreshStorage()` to discard the cache and force a reload from the new namespace:
+You can switch the namespace at any time, even when somebody has already asked about the login. The `User` object always answers for the one that is currently set.
 
-```php
-$user->getStorage()->setNamespace('admin');
-$user->refreshStorage(); // reload the state from the new namespace
-```
+The attribute `#[Requires(loggedIn: true)]` then concerns the same login, because it is evaluated after the method `checkRequirements()`.
 
 
 Multiple Authenticators

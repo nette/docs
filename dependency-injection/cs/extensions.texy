@@ -37,9 +37,10 @@ Z toho plyne důležitý důsledek: během kompilace ještě žádné služby ne
 Kompilace probíhá po fázích a rozšíření může vstoupit do každé z nich:
 
 1) zvaliduje se konfigurační sekce všech rozšíření (`getConfigSchema()`)
-2) každé rozšíření zaregistruje své služby (`loadConfiguration()`); uživatelská sekce `services:` se zpracovává jako poslední, takže aplikace má vždy poslední slovo
-3) jakmile jsou všechny definice na místě a typy služeb vyřešené, mohou je rozšíření upravovat (`beforeCompile()`)
-4) vygeneruje se třída kontejneru; rozšíření mohou ještě zasáhnout do jejího kódu (`afterCompile()`) a přidat kód, který poběží při startu aplikace ([inicializace |#Inicializační kód])
+2) `Register`: každé rozšíření zaregistruje své služby; potom se zpracuje uživatelská sekce `services:`, takže aplikace má vždy poslední slovo
+3) `Discover`: rozšíření mohou přidat služby, které závisí na tom, co už je zaregistrované, třeba výchozí logger, když aplikace žádný nemá
+4) `Modify`: všechny definice jsou na místě a typy služeb vyřešené, takže je rozšíření mohou prozkoumat a doplnit
+5) `Compile`: vygeneruje se třída kontejneru; rozšíření mohou ještě zasáhnout do jejího kódu a přidat kód, který poběží při startu aplikace ([inicializace |#Inicializační kód])
 
 .[note]
 Ve vývojářském režimu se kontejner automaticky překompiluje, kdykoli změníte konfigurační soubor nebo samotnou třídu rozšíření - obojí se sleduje jako závislost. Rozšíření tak můžete vyvíjet, aniž byste kdy mazali cache.
@@ -64,6 +65,9 @@ blog:
 A toto je celá třída:
 
 ```php
+use Nette\DI\Attributes\Hook;
+use Nette\DI\ContainerBuilder;
+use Nette\DI\Phase;
 use Nette\Schema\Expect;
 
 class BlogExtension extends Nette\DI\CompilerExtension
@@ -77,10 +81,9 @@ class BlogExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	public function loadConfiguration(): void
+	#[Hook(Phase::Register)]
+	private function registerServices(ContainerBuilder $builder): void
 	{
-		$builder = $this->getContainerBuilder();
-
 		$builder->addDefinition($this->prefix('articles'))
 			->setFactory(Blog\Articles::class, ['postsPerPage' => $this->config->postsPerPage]);
 
@@ -92,7 +95,11 @@ class BlogExtension extends Nette\DI\CompilerExtension
 }
 ```
 
-`getConfigSchema()` popisuje, co smí obsahovat sekce `blog:` (pojmenovaná podle klíče, pod kterým jsme rozšíření zaregistrovali), včetně typů a výchozích hodnot - zvalidované hodnoty jsou pak k dispozici v `$this->config`. V `loadConfiguration()` registrujeme služby. Všimněte si názvů: `$this->prefix('articles')` vytvoří `blog.articles`, takže se služby různých rozšíření nemohou srazit.
+`getConfigSchema()` popisuje, co smí obsahovat sekce `blog:` (pojmenovaná podle klíče, pod kterým jsme rozšíření zaregistrovali), včetně typů a výchozích hodnot - zvalidované hodnoty jsou pak k dispozici v `$this->config`.
+
+Atribut `#[Hook(Phase::Register)]` říká kompilátoru, ať metodu `registerServices()` zavolá ve fázi, kdy se registrují služby, a předá jí [ContainerBuilder |#ContainerBuilder], tedy objekt, který drží definice všech služeb. Název metody je na vás, takže může říkat, co metoda dělá. Může být dokonce privátní, protože ji nikdo kromě kompilátoru nevolá.
+
+Všimněte si názvů služeb: `$this->prefix('articles')` vytvoří `blog.articles`, takže se služby různých rozšíření nemohou srazit.
 
 A poslední řádky ukazují, proč rozšíření vůbec existují: služba `comments` se zaregistruje jen tehdy, když jsou komentáře povolené. Obyčejný konfigurační soubor takhle rozhodovat neumí.
 
@@ -104,7 +111,18 @@ Následující kapitoly popisují podrobně životní cyklus rozšíření, dál
 Životní cyklus rozšíření
 ========================
 
-Rozšíření dědí od [api:Nette\DI\CompilerExtension] a přepisuje některé ze čtyř metod `getConfigSchema()`, `loadConfiguration()`, `beforeCompile()` a `afterCompile()`, které kompilátor během kompilace volá v tomto pořadí.
+Rozšíření dědí od [api:Nette\DI\CompilerExtension]. Svou konfiguraci popisuje v metodě `getConfigSchema()` a práci dělá v metodách označených atributem `#[Hook]`, který říká, do které fáze kompilace metoda patří. Rozšíření jich může mít, kolik potřebuje, klidně i několik v jedné fázi. Fáze běží v tomto pořadí:
+
+| Fáze | K čemu slouží
+|------|--------------
+| `Phase::Register` | registrace služeb
+| `Phase::Discover` | registrace služeb, které závisí na tom, co už je zaregistrované, včetně služeb z uživatelské sekce `services:`
+| `Phase::Modify` | prohlížení a doplňování všech definic; typy jsou vyřešené, takže hledání podle typu je spolehlivé
+| `Phase::Compile` | úpravy vygenerované třídy kontejneru
+
+Metoda dostane jako parametr [ContainerBuilder |#ContainerBuilder], ve fázi `Compile` místo něj vygenerovanou třídu. Pokud ho metoda nepotřebuje, parametr vynechte.
+
+Hooky jsou k dispozici od verze 3.3. Starší verze místo nich používají metody s pevnými názvy, viz [Před verzí 3.3 |#Před verzí 3.3].
 
 
 getConfigSchema(): Nette\Schema\Schema .[method]
@@ -129,15 +147,15 @@ Zvalidovaná konfigurace je k dispozici v `$this->config` jako objekt `stdClass`
 Pokud hodnotu volby nelze znát v čase kompilace - pochází třeba z proměnné prostředí - označte ji pomocí `dynamic()`, např. `Expect::int()->dynamic()`. Více v [dynamických parametrech |application:bootstrapping#Dynamické parametry].
 
 
-loadConfiguration() .[method]
------------------------------
+Registrace služeb
+-----------------
 
-Místo, kde rozšíření registruje své služby, a to pomocí [ContainerBuilderu |#ContainerBuilder]:
+Své služby rozšíření registruje ve fázi `Register`, a to pomocí [ContainerBuilderu |#ContainerBuilder]:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function registerServices(ContainerBuilder $builder): void
 {
-	$builder = $this->getContainerBuilder();
 	$builder->addDefinition($this->prefix('articles'))
 		->setFactory(Blog\Articles::class);
 }
@@ -165,7 +183,8 @@ services:
 Tyto definice načteme metodou `loadDefinitionsFromConfig()`; názvy se oprefixují automaticky a soubor se sleduje jako závislost, takže jeho změna vyvolá překompilování:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function registerServices(): void
 {
 	$this->loadDefinitionsFromConfig(
 		$this->loadFromFile(__DIR__ . '/services.neon')['services'],
@@ -173,19 +192,39 @@ public function loadConfiguration(): void
 }
 ```
 
+V této fázi nehledejte služby podle typu. Uživatelská sekce `services:` se načítá až po ní a ostatní rozšíření možná ještě své služby nezaregistrovala, takže by odpověď byla neúplná. Hledání podle tagu přes `findByTag()` funguje v kterékoli fázi.
 
-beforeCompile() .[method]
--------------------------
 
-Ve chvíli volání této metody už builder drží **všechny** definice: vaše, definice ostatních rozšíření i ty z uživatelských konfiguračních souborů. Typy služeb jsou také vyřešené, takže vyhledávání podle typu je spolehlivé. Tato fáze je proto ideální pro prozkoumání a doplnění výsledného grafu služeb.
+Služby závislé na ostatních
+---------------------------
+
+Někdy má rozšíření zaregistrovat službu jen tehdy, když aplikace nemá vlastní, třeba logger. Ve fázi `Register` to ještě vědět nemůže, protože uživatelské služby přijdou na řadu až později. Fáze `Discover` běží, když už jsou zaregistrované všechny služby, takže otázka, jestli existuje služba nějakého typu, dostane spolehlivou odpověď:
+
+```php
+#[Hook(Phase::Discover)]
+private function registerLogger(ContainerBuilder $builder): void
+{
+	if (!$builder->getByType(Psr\Log\LoggerInterface::class)) {
+		$builder->addDefinition($this->prefix('logger'))
+			->setFactory(Blog\NullLogger::class);
+	}
+}
+```
+
+Služba `blog.logger` přibude jen tehdy, když logger nezaregistrovala aplikace ani jiné rozšíření.
+
+
+Doplnění definic
+----------------
+
+Když začne fáze `Modify`, builder už drží **všechny** definice: vaše, definice ostatních rozšíření i ty z uživatelských konfiguračních souborů. Typy služeb jsou také vyřešené, takže vyhledávání podle typu je spolehlivé. Tato fáze je proto ideální pro prozkoumání a doplnění výsledného grafu služeb.
 
 Typicky vyhledáte služby podle tagu nebo typu a nalezené definice doplníte:
 
 ```php
-public function beforeCompile(): void
+#[Hook(Phase::Modify)]
+private function attachLogger(ContainerBuilder $builder): void
 {
-	$builder = $this->getContainerBuilder();
-
 	foreach ($builder->findByTag('logaware') as $name => $attrs) {
 		$builder->getDefinition($name)->addSetup('setLogger');
 	}
@@ -198,21 +237,22 @@ Můžete také spolupracovat s ostatními zaregistrovanými rozšířeními, kte
 
 ```php
 foreach ($this->compiler->getExtensions(FooExtension::class) as $extension) {
-	// ...
+	// přečte konfiguraci rozšíření přes $extension->getConfig()
 }
 ```
 
 
-afterCompile(Nette\PhpGenerator\ClassType $class) .[method]
------------------------------------------------------------
+Úpravy vygenerované třídy
+-------------------------
 
-V poslední fázi je třída kontejneru vygenerovaná jako objekt [ClassType |php-generator:#Třídy] knihovny [PHP Generator |php-generator:]. Obsahuje tovární metodu pro každou službu a čeká na zápis do cache. Její kód můžete ještě upravit:
+V poslední fázi, `Compile`, je třída kontejneru vygenerovaná jako objekt [ClassType |php-generator:#Třídy] knihovny [PHP Generator |php-generator:]. Obsahuje tovární metodu pro každou službu a čeká na zápis do cache. Hook místo builderu dostane tuto třídu a její kód může ještě upravit:
 
 ```php
-public function afterCompile(Nette\PhpGenerator\ClassType $class): void
+#[Hook(Phase::Compile)]
+private function adjustContainer(Nette\PhpGenerator\ClassType $class): void
 {
 	$method = $class->getMethod('__construct');
-	// ...
+	// tady upravíte kód konstruktoru kontejneru
 }
 ```
 
@@ -225,23 +265,55 @@ Inicializační kód
 Všechny předchozí fáze ovlivňují, jak se kontejner *sestaví*. Kromě toho může rozšíření vygenerovat kód, který poběží za *běhu aplikace*, hned po vytvoření kontejneru - třeba nastartovat session nebo spustit služby. Kód se zapisuje do objektu `$this->initialization` jeho metodou [addBody() |php-generator:#Těla metod a funkcí]:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Modify)]
+private function createStartupServices(ContainerBuilder $builder): void
 {
-	// služby s tagem 'run' se musí vytvořit hned po startu kontejneru
-	$builder = $this->getContainerBuilder();
-	foreach ($builder->findByTag('run') as $name => $attrs) {
+	// služby s tagem 'blog.startup' se musí vytvořit hned po startu kontejneru
+	foreach ($builder->findByTag('blog.startup') as $name => $attrs) {
 		$this->initialization->addBody('$this->getService(?);', [$name]);
 	}
 }
 ```
 
+Hook běží ve fázi `Modify`, takže najde i služby, které tagem označil uživatel v konfiguraci.
+
 Samotné Nette používá inicializaci například k automatickému startu session nebo k odeslání bezpečnostních HTTP hlaviček. A pamatujte: na rozdíl od všeho ostatního v rozšíření tento kód běží při **každém požadavku**, takže ho udržujte malý.
+
+
+Pořadí hooků
+------------
+
+V rámci jedné fáze běží hooky různých rozšíření v pořadí, v jakém byla rozšíření zaregistrovaná. Když váš hook musí proběhnout před jiným rozšířením nebo po něm, řekněte to v atributu:
+
+```php
+#[Hook(Phase::Modify, after: '*')]
+private function attachLogger(ContainerBuilder $builder): void
+{
+	// připojí logger ke službám s tagem 'logaware', stejně jako výše
+}
+```
+
+`after: '*'` znamená "až po hoocích všech ostatních rozšíření v této fázi", takže `attachLogger()` vidí i tagy `logaware`, které ve fázi `Modify` přidají jiná rozšíření. Místo `'*'` můžete uvést konkrétní třídu rozšíření, třeba `after: Nette\DI\Extensions\DecoratorExtension::class`, nebo použít `before:`; obojí přijímá i pole tříd. Rozšíření, které není nainstalované, se přeskočí, takže svůj hook můžete řadit i vůči volitelnému rozšíření.
+
+
+Před verzí 3.3
+--------------
+
+Před verzí 3.3 dělalo rozšíření svou práci ve třech metodách s pevnými názvy, které přepisovalo. Ty jsou nyní zastaralé, ale fungují dál a rozšíření je může s hooky dokonce kombinovat:
+
+| Metoda | Odpovídá
+|--------|---------
+| `loadConfiguration()` | `Phase::Register`
+| `beforeCompile()` | `Phase::Modify`
+| `afterCompile(Nette\PhpGenerator\ClassType $class)` | `Phase::Compile`
+
+Převést takovou metodu je snadné: označte ji atributem její fáze, dejte jí název, který říká, co dělá, a builder si vezměte z parametru místo volání `$this->getContainerBuilder()`. Fáze `Discover` mezi nimi protějšek nemá.
 
 
 ContainerBuilder
 ================
 
-[api:Nette\DI\ContainerBuilder] je objekt, kterým rozšíření mluví s kompilátorem. Drží [definice |#Jak probíhá kompilace] všech služeb a nabízí metody pro jejich přidávání, vyhledávání a úpravy. Získáte ho v `loadConfiguration()` a `beforeCompile()`:
+[api:Nette\DI\ContainerBuilder] je objekt, kterým rozšíření mluví s kompilátorem. Drží [definice |#Jak probíhá kompilace] všech služeb a nabízí metody pro jejich přidávání, vyhledávání a úpravy. Hook ho dostane jako parametr, kdekoli jinde v rozšíření ho získáte takto:
 
 ```php
 $builder = $this->getContainerBuilder();
@@ -327,7 +399,7 @@ if ($builder->getByType(Psr\Log\LoggerInterface::class)) {
 Typy definic
 ------------
 
-Každá metoda `add*Definition()` vrací jiný druh definice. Všechny dědí od společného předka `Nette\DI\Definitions\Definition`:
+Každá metoda `add*Definition()` vrací jiný druh definice. Všechny dědí od společného předka `Nette\DI\Definition` (před verzí 3.2.8 `Nette\DI\Definitions\Definition`):
 
 - **`ServiceDefinition`** - běžná služba; nastavuje se přes `setType()`, `setFactory()`, `addSetup()`, `addTag()` a `setAutowired()`
 - **`FactoryDefinition`** - [generovaná továrna |factory]: rozhraní, jehož metoda `create()` vrací při každém volání nový objekt
@@ -409,7 +481,7 @@ Složitější argumenty
 Někdy argument továrny nebo setup volání není obyčejná hodnota, název třídy ani reference `@service`. Pro tyto případy existují:
 
 - `new Nette\DI\Definitions\Statement(Blog\Panel::class, [$args])` - objekt vytvořený na místě, "anonymní služba" použitá jako argument
-- `new Nette\DI\Definitions\Reference('blog.articles')` - reference na službu, objektový protějšek zápisu `@name`
+- `new Nette\DI\Expressions\Reference('blog.articles')` - reference na službu, objektový protějšek zápisu `@name` (před verzí 3.3 `Nette\DI\Definitions\Reference`)
 - `$builder::literal('PHP_SAPI')` - kus surového PHP kódu vloženého tak, jak je, do vygenerovaného kontejneru
 
 Příklad - registrace Tracy panelu:
@@ -430,7 +502,8 @@ Exportované tagy a typy
 Abyste tomu předešli, řekněte kompilátoru, které tagy a typy se musí vždy exportovat:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function exportMetadata(): void
 {
 	// tento tag se bude exportovat vždy, i když je export omezený
 	$this->compiler->addExportedTag('event.subscriber');

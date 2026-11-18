@@ -37,9 +37,10 @@ This has an important consequence: during compilation, no services exist yet. Wh
 Compilation proceeds in phases, and an extension can step into each of them:
 
 1) the configuration sections of all extensions are validated (`getConfigSchema()`)
-2) each extension registers its services (`loadConfiguration()`); the user's `services:` section is processed last, so the application always has the final word
-3) once all definitions are in place and service types are resolved, extensions may modify them (`beforeCompile()`)
-4) the container class is generated; extensions can still adjust its code (`afterCompile()`) and emit code that will run when the application starts ([initialization |#Initialization Code])
+2) `Register`: each extension registers its services; then the user's `services:` section is processed, so the application always has the final word
+3) `Discover`: extensions may add services that depend on what is already registered, such as a default logger when the application has none
+4) `Modify`: all definitions are in place and service types are resolved, so extensions may inspect and complete them
+5) `Compile`: the container class is generated; extensions can still adjust its code and emit code that will run when the application starts ([initialization |#Initialization Code])
 
 .[note]
 In developer mode, the container is automatically recompiled whenever you change a configuration file or the extension class itself - both are tracked as dependencies. So you can develop extensions without ever clearing a cache.
@@ -64,6 +65,9 @@ blog:
 And this is the whole class:
 
 ```php
+use Nette\DI\Attributes\Hook;
+use Nette\DI\ContainerBuilder;
+use Nette\DI\Phase;
 use Nette\Schema\Expect;
 
 class BlogExtension extends Nette\DI\CompilerExtension
@@ -77,10 +81,9 @@ class BlogExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	public function loadConfiguration(): void
+	#[Hook(Phase::Register)]
+	private function registerServices(ContainerBuilder $builder): void
 	{
-		$builder = $this->getContainerBuilder();
-
 		$builder->addDefinition($this->prefix('articles'))
 			->setFactory(Blog\Articles::class, ['postsPerPage' => $this->config->postsPerPage]);
 
@@ -92,7 +95,11 @@ class BlogExtension extends Nette\DI\CompilerExtension
 }
 ```
 
-`getConfigSchema()` describes what the `blog:` section (named after the key under which we registered the extension) may contain, including types and default values - the validated values are then available in `$this->config`. In `loadConfiguration()`, we register the services. Note the names: `$this->prefix('articles')` produces `blog.articles`, so services of different extensions cannot clash.
+`getConfigSchema()` describes what the `blog:` section (named after the key under which we registered the extension) may contain, including types and default values - the validated values are then available in `$this->config`.
+
+The `#[Hook(Phase::Register)]` attribute tells the compiler to call `registerServices()` in the phase in which services are registered, and to pass it the [ContainerBuilder |#ContainerBuilder], the object holding the definitions of all services. The name of the method is up to you, so it can say what the method does. It can even be private, because nobody but the compiler calls it.
+
+Note the names of the services: `$this->prefix('articles')` produces `blog.articles`, so services of different extensions cannot clash.
 
 And the last few lines show why extensions exist at all: the `comments` service is only registered when comments are enabled. A plain configuration file cannot make such decisions.
 
@@ -104,7 +111,18 @@ The following chapters describe the extension lifecycle in detail, then the [Con
 Extension Lifecycle
 ===================
 
-An extension inherits from [api:Nette\DI\CompilerExtension] and overrides some of the four methods `getConfigSchema()`, `loadConfiguration()`, `beforeCompile()`, and `afterCompile()`, which the compiler calls in this order during compilation.
+An extension inherits from [api:Nette\DI\CompilerExtension]. It describes its configuration in the `getConfigSchema()` method and does its work in methods marked with the `#[Hook]` attribute, which says which phase of the compilation the method belongs to. An extension can have as many of them as it needs, even several in one phase. The phases run in this order:
+
+| Phase | What it is for
+|-------|---------------
+| `Phase::Register` | registering services
+| `Phase::Discover` | registering services that depend on what is already registered, the services from the user's `services:` section included
+| `Phase::Modify` | inspecting and completing all definitions; types are resolved, so searching by type is reliable
+| `Phase::Compile` | adjusting the generated class of the container
+
+The method gets the [ContainerBuilder |#ContainerBuilder] as its parameter, in the `Compile` phase the generated class instead. If the method doesn't need it, leave the parameter out.
+
+Hooks are available since version 3.3. Older versions use methods with fixed names instead, see [Before Version 3.3 |#Before Version 3.3].
 
 
 getConfigSchema(): Nette\Schema\Schema .[method]
@@ -129,15 +147,15 @@ The validated configuration is available in `$this->config` as an `stdClass` obj
 If the value of an option cannot be known at compile time - it comes from an environment variable, for example - mark it with `dynamic()`, e.g. `Expect::int()->dynamic()`. More in [dynamic parameters |application:bootstrapping#Dynamic Parameters].
 
 
-loadConfiguration() .[method]
------------------------------
+Registering Services
+--------------------
 
-The place where the extension registers its services, using the [ContainerBuilder |#ContainerBuilder]:
+The extension registers its services in the `Register` phase, using the [ContainerBuilder |#ContainerBuilder]:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function registerServices(ContainerBuilder $builder): void
 {
-	$builder = $this->getContainerBuilder();
 	$builder->addDefinition($this->prefix('articles'))
 		->setFactory(Blog\Articles::class);
 }
@@ -165,7 +183,8 @@ services:
 We load these definitions with `loadDefinitionsFromConfig()`; the names get prefixed automatically, and the file is tracked as a dependency, so changing it triggers recompilation:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function registerServices(): void
 {
 	$this->loadDefinitionsFromConfig(
 		$this->loadFromFile(__DIR__ . '/services.neon')['services'],
@@ -173,19 +192,39 @@ public function loadConfiguration(): void
 }
 ```
 
+In this phase, don't search for services by type. The user's `services:` section is loaded only after it, and other extensions may not have registered theirs yet, so the answer would be incomplete. Searching by tag with `findByTag()` works in any phase.
 
-beforeCompile() .[method]
--------------------------
 
-When this method is called, the builder already holds **all** definitions: yours, those of other extensions, and those from the user's configuration files. Service types have also been resolved, so searching by type is reliable. That makes this phase ideal for inspecting and completing the final service graph.
+Services That Depend on Others
+------------------------------
+
+Sometimes an extension should register a service only when the application doesn't have one of its own, for example a logger. In the `Register` phase it cannot know yet, because the user's services come later. The `Discover` phase runs after all services are registered, so asking whether a service of some type exists gives a reliable answer:
+
+```php
+#[Hook(Phase::Discover)]
+private function registerLogger(ContainerBuilder $builder): void
+{
+	if (!$builder->getByType(Psr\Log\LoggerInterface::class)) {
+		$builder->addDefinition($this->prefix('logger'))
+			->setFactory(Blog\NullLogger::class);
+	}
+}
+```
+
+The `blog.logger` service is added only when neither the application nor another extension registered a logger.
+
+
+Completing Definitions
+----------------------
+
+When the `Modify` phase starts, the builder holds **all** definitions: yours, those of other extensions, and those from the user's configuration files. Service types have also been resolved, so searching by type is reliable. That makes this phase ideal for inspecting and completing the final service graph.
 
 Typically, you search services by tag or by type and complete the found definitions:
 
 ```php
-public function beforeCompile(): void
+#[Hook(Phase::Modify)]
+private function attachLogger(ContainerBuilder $builder): void
 {
-	$builder = $this->getContainerBuilder();
-
 	foreach ($builder->findByTag('logaware') as $name => $attrs) {
 		$builder->getDefinition($name)->addSetup('setLogger');
 	}
@@ -198,21 +237,22 @@ You can also cooperate with other registered extensions, obtained via `$this->co
 
 ```php
 foreach ($this->compiler->getExtensions(FooExtension::class) as $extension) {
-	// ...
+	// reads the configuration of the extension with $extension->getConfig()
 }
 ```
 
 
-afterCompile(Nette\PhpGenerator\ClassType $class) .[method]
------------------------------------------------------------
+Adjusting the Generated Class
+-----------------------------
 
-In the last phase, the container class is generated as a [ClassType |php-generator:#Classes] object of the [PHP Generator |php-generator:] library. It contains a factory method for every service and is about to be written to the cache. You can still modify its code:
+In the last phase, `Compile`, the container class is generated as a [ClassType |php-generator:#Classes] object of the [PHP Generator |php-generator:] library. It contains a factory method for every service and is about to be written to the cache. Instead of the builder, the hook gets this class and can still modify its code:
 
 ```php
-public function afterCompile(Nette\PhpGenerator\ClassType $class): void
+#[Hook(Phase::Compile)]
+private function adjustContainer(Nette\PhpGenerator\ClassType $class): void
 {
 	$method = $class->getMethod('__construct');
-	// ...
+	// here you change the code of the container's constructor
 }
 ```
 
@@ -225,23 +265,55 @@ Initialization Code
 All the previous phases influence how the container is *built*. In addition, an extension can emit code that runs at *runtime*, right after the container is created - for example, to start a session or launch services. The code is written into the `$this->initialization` object using its [addBody() |php-generator:#Method and Function Bodies] method:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Modify)]
+private function createStartupServices(ContainerBuilder $builder): void
 {
-	// services with the 'run' tag must be created right after the container starts
-	$builder = $this->getContainerBuilder();
-	foreach ($builder->findByTag('run') as $name => $attrs) {
+	// services with the 'blog.startup' tag must be created right after the container starts
+	foreach ($builder->findByTag('blog.startup') as $name => $attrs) {
 		$this->initialization->addBody('$this->getService(?);', [$name]);
 	}
 }
 ```
 
+The hook runs in the `Modify` phase, so it also finds the services the user tagged in the configuration.
+
 Nette itself uses initialization, for example, to automatically start the session or to send security HTTP headers. And keep in mind: unlike everything else in an extension, this code runs on **every request**, so keep it small.
+
+
+Order of Hooks
+--------------
+
+Within one phase, the hooks of different extensions run in the order in which the extensions were registered. When your hook has to run before or after another extension, say so in the attribute:
+
+```php
+#[Hook(Phase::Modify, after: '*')]
+private function attachLogger(ContainerBuilder $builder): void
+{
+	// attaches the logger to services with the 'logaware' tag, as above
+}
+```
+
+`after: '*'` means "after the hooks of all other extensions in this phase", so `attachLogger()` also sees the `logaware` tags that other extensions add in the `Modify` phase. Instead of `'*'`, you can name a particular extension class, such as `after: Nette\DI\Extensions\DecoratorExtension::class`, or use `before:`; both also accept an array of classes. An extension that isn't installed is ignored, so you can order your hook against an optional one.
+
+
+Before Version 3.3
+------------------
+
+Before version 3.3, an extension did its work in three methods with fixed names, which it overrode. They are deprecated now, but they keep working, and an extension can even combine them with hooks:
+
+| Method | Corresponds to
+|--------|---------------
+| `loadConfiguration()` | `Phase::Register`
+| `beforeCompile()` | `Phase::Modify`
+| `afterCompile(Nette\PhpGenerator\ClassType $class)` | `Phase::Compile`
+
+Converting such a method is simple: mark it with the attribute of its phase, give it a name that says what it does, and take the builder from the parameter instead of calling `$this->getContainerBuilder()`. The `Discover` phase has no counterpart among them.
 
 
 ContainerBuilder
 ================
 
-[api:Nette\DI\ContainerBuilder] is the object through which an extension talks to the compiler. It holds the [definitions |#How Compilation Works] of all services and offers methods for adding, looking up, and modifying them. You obtain it in `loadConfiguration()` and `beforeCompile()`:
+[api:Nette\DI\ContainerBuilder] is the object through which an extension talks to the compiler. It holds the [definitions |#How Compilation Works] of all services and offers methods for adding, looking up, and modifying them. A hook gets it as its parameter; anywhere else in the extension, you obtain it like this:
 
 ```php
 $builder = $this->getContainerBuilder();
@@ -327,7 +399,7 @@ if ($builder->getByType(Psr\Log\LoggerInterface::class)) {
 Definition Types
 ----------------
 
-Each `add*Definition()` method returns a different kind of definition. All of them extend the common ancestor `Nette\DI\Definitions\Definition`:
+Each `add*Definition()` method returns a different kind of definition. All of them extend the common ancestor `Nette\DI\Definition` (before version 3.2.8 `Nette\DI\Definitions\Definition`):
 
 - **`ServiceDefinition`** - an ordinary service; configured with `setType()`, `setFactory()`, `addSetup()`, `addTag()`, and `setAutowired()`
 - **`FactoryDefinition`** - a [generated factory |factory]: an interface whose `create()` method returns a new object on each call
@@ -409,7 +481,7 @@ Complex Arguments
 Sometimes an argument for a factory or a setup call is not a plain value, a class name, or a `@service` reference. For those cases, there are:
 
 - `new Nette\DI\Definitions\Statement(Blog\Panel::class, [$args])` - an object created in place, an "anonymous service" used as an argument
-- `new Nette\DI\Definitions\Reference('blog.articles')` - a reference to a service, the object counterpart of the `@name` string
+- `new Nette\DI\Expressions\Reference('blog.articles')` - a reference to a service, the object counterpart of the `@name` string (before version 3.3 `Nette\DI\Definitions\Reference`)
 - `$builder::literal('PHP_SAPI')` - a piece of raw PHP code inserted as-is into the generated container
 
 Example - registering a Tracy panel:
@@ -430,7 +502,8 @@ The [metadata export |configuration#Metadata Export] can be restricted in the co
 To prevent this, tell the compiler which tags and types must always be exported:
 
 ```php
-public function loadConfiguration(): void
+#[Hook(Phase::Register)]
+private function exportMetadata(): void
 {
 	// this tag will always be exported, even when the export is restricted
 	$this->compiler->addExportedTag('event.subscriber');

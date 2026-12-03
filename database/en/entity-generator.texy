@@ -1,0 +1,366 @@
+Entity Generator .{data-version:3.3.1}
+**************************************
+
+<div class=perex>
+
+Is there a new column in your database? Run one command and your [entity |mapping] knows about it. The generator reads the structure of your database, creates classes for the rows of its tables, and in the classes you already have, it brings the list of columns in line with reality.
+
+- it takes the types from your database and your settings, so they match what you really find in a row
+- it adds the relations between tables as well
+- it leaves alone your methods, your comments and the types you made more precise
+- in automated checks on a server (CI) it makes sure that the classes and the database have not drifted apart
+
+</div>
+
+The generator is part of the `nette/database` package, so you already have it installed. Entities themselves, what they are for and how to work with them, are introduced on the [Entities |mapping] page.
+
+
+Setup
+=====
+
+The generator needs to know two things: which class belongs to which table and how to reach the database.
+
+The first is answered by the `mapping` section of your configuration. It is the same one your application uses to find entities:
+
+```neon
+database:
+	dsn: ...
+	mapping:
+		tables: App\Entity\*Row
+```
+
+The second is a job for a short file that hands the [DI container |dependency-injection:] of your application to the generator, that is the object holding all its services, including the database. The generator takes both the connection and the mapping from it, so you do not set anything up twice and do not copy the database password anywhere.
+
+
+Nette Application
+-----------------
+
+Add a method to the `Bootstrap` class, which every [Web Project |https://github.com/nette/web-project] has. It prepares the application in development mode:
+
+```php
+// app/Bootstrap.php
+public function bootDevelopmentTools(): Nette\DI\Container
+{
+	$this->configurator->setDebugMode(true);
+	return $this->bootWebApplication();
+}
+```
+
+Why development mode? On the command line, Nette itself chooses [production mode |application:bootstrapping#Development vs Production Mode], and there it does not watch for changes in the configuration. The generator would then work with settings that are no longer valid.
+
+And now the file itself. Save it as `bin/explorer.php`:
+
+```php
+<?php
+
+require __DIR__ . '/../vendor/autoload.php';
+
+return (new App\Bootstrap)->bootDevelopmentTools();
+```
+
+Notice the word `return`: the file does not run the application, it only returns its container.
+
+.[note]
+Web Project has a `.gitignore` file in the `bin/` directory that makes Git overlook new scripts. Add the line `!explorer.php` to it, so that the file gets to your colleagues and to the CI server too.
+
+Two variations that may come in handy:
+
+- In older projects, `Bootstrap` has a static method `boot()` that returns a `Configurator`. Do not add anything to it and end the file with the line `return App\Bootstrap::boot()->setDebugMode(true)->createContainer();`
+- If you use [several connections |configuration#Multiple Connections], the generator works with the main one. For another one, write a separate file that returns its `Explorer` directly from the container: `->getService('database.another.explorer')`.
+
+
+Without the Framework
+---------------------
+
+Instead of a container, the file can return the `Explorer` object directly. Create it [the same way as in your application |guide#Manual Creation of Explorer] and pass the mapping as the last argument:
+
+```php
+<?php
+
+use Nette\Caching\Storages\MemoryStorage;
+use Nette\Database\Connection;
+use Nette\Database\Conventions\DiscoveredConventions;
+use Nette\Database\DefaultEntityMapping;
+use Nette\Database\Explorer;
+use Nette\Database\Structure;
+
+require __DIR__ . '/../vendor/autoload.php';
+
+$connection = new Connection('mysql:host=127.0.0.1;dbname=bookstore', 'user', 'password');
+$storage = new MemoryStorage;
+$structure = new Structure($connection, $storage);
+
+return new Explorer(
+	$connection,
+	$structure,
+	new DiscoveredConventions($structure),
+	$storage,
+	new DefaultEntityMapping(['*' => 'App\Entity\*Row']),
+);
+```
+
+
+First Run
+=========
+
+Let's take a bookstore with the tables `author`, `book`, `tag` and `book_tag`. Give the generator the file you prepared and the directory where it should put the classes:
+
+```shell
+php vendor/nette/database/tools/generate-entities.php bin/explorer.php app/Entity
+```
+
+A moment later it is done:
+
+```
+Created app/Entity/AuthorRow.php
+Created app/Entity/BookRow.php
+Created app/Entity/BookTagRow.php
+Created app/Entity/TagRow.php
+Updated: 0, created: 4.
+```
+
+This is the `BookRow` class, and you did not have to write a line of it:
+
+```php
+<?php declare(strict_types=1);
+
+namespace App\Entity;
+
+use Nette\Database\Table\ActiveRow;
+
+
+/**
+ * @property-read int $id
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read string $title
+ * @property-read float $price
+ * @property-read ?string $genre
+ * @property-read ?string $note
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+Every column has a type, and those where the database allows `NULL` have a question mark. At the end there are two [relations |mapping#Relations]: the generator found foreign keys, so `$book->author` takes you to a row of the `author` table.
+
+The class is yours now. Write methods, constants and comments in it; the next run will leave them alone.
+
+The command is long, so save it in your `composer.json`:
+
+```json
+{
+	"scripts": {
+		"entities": "php vendor/nette/database/tools/generate-entities.php bin/explorer.php app/Entity"
+	}
+}
+```
+
+From now on, all you type is `composer entities`.
+
+
+Updating After a Migration
+==========================
+
+A few weeks later, `BookRow` is a real entity. It has a description, a remark next to the price, a [more precise type |mapping#Column Values in an Enum] of the genre and a method of its own:
+
+```php
+/**
+ * Book offered by the bookstore.
+ *
+ * @property-read int $id
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read string $title
+ * @property-read float $price  including VAT
+ * @property-read ?value-of<Genre> $genre
+ * @property-read ?string $note
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+	public function isPublished(): bool
+	{
+		return $this->published_at !== null
+			&& $this->published_at <= new \DateTime;
+	}
+}
+```
+
+Then comes a migration, a change of the database structure. It adds the column `isbn` to the `book` table, and the column `next_volume_id` with a foreign key to the next volume of the book, and it drops the column `note`. You run `composer entities`:
+
+```
+Updated app/Entity/BookRow.php: added ?string $isbn, ?int $next_volume_id, ?BookRow $next_volume; removed ?string $note
+Updated: 1, created: 0.
+```
+
+And this is all that has changed in the file:
+
+```
+  * @property-read ?value-of<Genre> $genre
+- * @property-read ?string $note
+  * @property-read ?\Nette\Utils\DateTime $published_at
++ * @property-read ?string $isbn
++ * @property-read ?int $next_volume_id
+  * @property-read AuthorRow $author
+  * @property-read ?AuthorRow $translator
++ * @property-read ?BookRow $next_volume
+  */
+```
+
+The description of the class, the remark next to the price, the type of the genre and the method have all stayed in place. Commit the change of the class together with the migration: whoever reads the commit will see in a few lines what happened to the database. And if your code still uses the dropped column somewhere, PHPStan will now find it.
+
+
+What Changes and What Stays
+===========================
+
+The generator works only with the `@property-read` (and `@property`) lines in the comment above the class. The rest of the file stays the same to the last character. And when you run it twice in a row, the second run changes nothing.
+
+|* What is in the class  |* What the generator does
+|---------------------------------
+| a column is missing | adds it according to the order of columns in the table
+| a relation is missing | adds it to the end of the list
+| a column that is no longer in the table | removes it
+| a type that does not match the database | corrects it, for example `int` to `?int` or `string` to `float`
+| a type you made more precise, such as `value-of<Genre>` or `positive-int` | keeps it, only adds or removes `null` according to the database
+| text after the property name and the order of lines | leaves them alone
+| a property declared in PHP, for example with a [hook |mapping#Property Hooks] | skips it and no longer checks whether its column exists
+
+
+Properties That Are Not Columns
+-------------------------------
+
+When the generator finds nothing in the table for an annotation, it takes it for a remnant of a dropped column and removes it. That would also happen to `@property-read int $book_count`, even though it is an alias you compute in the `select()` method. Describe such a property with a [hook |mapping#Property Hooks], which the generator leaves alone.
+
+If a class has its own `__get()` method, anything can come out of it. In such a class, the generator therefore only adds and corrects columns and never removes any.
+
+
+One Class for Several Tables
+----------------------------
+
+The mapping can assign the same class to several tables. A list of columns could not be true for all of them, so the generator leaves such a class out and mentions it at the end of its output:
+
+```
+Left alone, because they belong to more tables: App\Entity\CodeRow.
+```
+
+
+Where the Types Come From
+=========================
+
+The generator does not guess types from their names in SQL. It finds out what type a value will have when you read it from a row, so it takes into account [type conversion |type-conversion] and the options of your connection from the [configuration]:
+
+|* Option  |* Type in the class
+|---------------------------------
+| `newDateTime: true` | date and time are `\DateTimeImmutable` instead of `\Nette\Utils\DateTime`
+| `convertBoolean: true` | `TINYINT(1)` in MySQL is `bool` instead of `int`
+
+Have you decided to change one of them? Run the generator again and it corrects the types in all classes.
+
+Sometimes the type cannot be found out, for example for an expression in a database view in SQLite. The property then gets the type `mixed`. Replace it with the right one and the generator will respect your choice.
+
+
+Which Classes to Create
+=======================
+
+The directory at the end of the command means: create a class for every table that has none. Would you like entities only for some tables? Create their classes yourself, they can be empty, and leave the directory out. The generator then works only with what exists:
+
+```shell
+php vendor/nette/database/tools/generate-entities.php bin/explorer.php
+```
+
+```
+Updated app/Entity/BookRow.php: added int $id, int $author_id, ?int $translator_id, string $title, float $price, ?string $genre, ?string $note, ?\Nette\Utils\DateTime $published_at, ActiveRow $author, ?ActiveRow $translator
+Updated: 1, created: 0.
+Tables without a class: 3. Add a directory to the command to create them.
+```
+
+The `$author` property has the type `ActiveRow` for now, because the `AuthorRow` class does not exist. Once you create it, the next run makes the type more precise.
+
+Or it is the other way round and you want entities for all tables but a few, such as the table of your migration tool. Assign the generic `ActiveRow` to them in the mapping and the generator leaves them out:
+
+```neon
+database:
+	mapping:
+		tables:
+			migrations: Nette\Database\Table\ActiveRow
+			*: App\Entity\*Row
+```
+
+The directory must correspond to the namespace of the classes, otherwise the autoloader will not find them. If your mapping leads to several namespaces, create the first class in each of them by hand. The generator puts the others next to it.
+
+
+Checking in CI
+==============
+
+It is easy to forget the generator after a migration. Let CI watch over it: with the `--check` option, the generator writes nothing and only prints what it would change:
+
+```shell
+composer entities -- --check
+```
+
+```
+Outdated app/Entity/BookRow.php: add ?string $isbn, ?int $next_volume_id, ?BookRow $next_volume; remove ?string $note
+Outdated: 1, missing: 0. Run the command without --check to write the changes.
+```
+
+It also reports the result with its exit code, which tells the CI server whether to mark the build as failed:
+
+|* Code  |* Meaning
+|---------------------------------
+| `0` | the classes match the database, or the generator has just updated them
+| `1` | only with `--check`: a class does not match or is missing
+| `2` | the generator could not do its work and printed the reason
+
+The check needs a database with the current structure, most likely the same one your tests use in CI. In GitHub Actions, add a step after the one that creates it:
+
+```yaml
+- name: Create the database
+  run: php bin/migrate.php    # your own way of creating the database structure
+
+- name: Check entities
+  run: composer entities -- --check
+```
+
+When the command contains the directory, the check also makes sure that every table has its class. Without it, only the existing classes are checked.
+
+
+The Generator and an AI Agent
+=============================
+
+An agent that writes a migration can update the entities right after it. Just tell it so in the `AGENTS.md` file, where agents look for instructions about the project:
+
+```
+## Database
+
+- The columns of tables and their types are in the classes `app/Entity/*Row.php`. Do not guess them.
+- After every change of the database structure, run `composer entities`.
+- Do not write `@property-read` lines by hand. You may only make a type more precise, for example `value-of<Genre>`.
+```
+
+The classes then remain a reliable description of the database, no matter who wrote the migration.
+
+
+When the Generator Reports an Error
+===================================
+
+The generator prepares all changes first and only then writes them. So when something stops it halfway, your classes are still as they were. What do the messages mean?
+
+`The application does not say which class belongs to which table.` Your configuration lacks `mapping: tables`. If it is there, the application probably runs with a cached configuration: check that the file you give the generator uses development mode, or delete the `temp/cache` directory.
+
+`Bootstrap file '...' must return Nette\Database\Explorer or Nette\DI\Container, but it does not return anything.` The last line of `bin/explorer.php` lacks `return`.
+
+`File '...' for class ... is already taken and the class is not in it.` The place where the generator should store the class holds a file with something else. It does not overwrite it. You have probably given a directory that does not correspond to the namespace in the mapping.
+
+`Class ... of table '...' must extend Nette\Database\Table\ActiveRow.` The mapping leads to a class that is not an entity.
+
+`Column '...' cannot be addressed through entity mapping: ...` The name of the column cannot be converted to camelCase and back. Add it to the [except |mapping#camelCase Properties] option.
+
+{{maintitle: Nette Database Entity Generator: PHP Classes from Tables}}
+{{description: Generate typed PHP classes for your database tables and update them with one command after every migration. The code you wrote in them stays untouched.}}

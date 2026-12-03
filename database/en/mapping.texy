@@ -1,0 +1,539 @@
+Entities .{data-version:3.3.0}
+******************************
+
+<div class=perex>
+
+Your database knows exactly that the price of a book is a decimal number and that its publication date may be missing. PHP has no idea. An entity tells it: it is your own class for the rows of one table, where every column has a name and a type. What do you get?
+
+- your editor suggests columns and relations and shows their types
+- [PHPStan |tools:phpstan-rules], which looks for bugs without running the code, finds a typo in a column name or a forgotten `null`
+- an AI agent reads the columns instead of guessing them
+- your own methods have a home, for example `$book->isPublished()`
+
+And you do not write the list of columns by hand. The [entity generator |entity-generator] creates it from your database and brings it up to date after every migration.
+
+</div>
+
+
+Why Columns Need Types
+======================
+
+Let's take a bookstore with the tables you know from the [Explorer |explorer#Relationships Between Tables] chapter: authors in `author`, books in `book`, tags in `tag` and the junction table `book_tag`. The books look like this:
+
+```sql
+CREATE TABLE book (
+	id INTEGER PRIMARY KEY,
+	author_id INTEGER NOT NULL,
+	translator_id INTEGER,
+	title VARCHAR(200) NOT NULL,
+	price DECIMAL(10, 2) NOT NULL,
+	genre VARCHAR(20),
+	note TEXT,
+	published_at DATETIME,
+	FOREIGN KEY (author_id) REFERENCES author (id),
+	FOREIGN KEY (translator_id) REFERENCES author (id)
+);
+```
+
+Without any setup, Explorer returns every row as an [ActiveRow |api:Nette\Database\Table\ActiveRow] object, and that can contain anything. So this code looks fine, but there are two bugs in it:
+
+```php
+foreach ($explorer->table('book') as $book) {
+	echo $book->titel;
+	echo $book->published_at->format('j. n. Y');
+}
+```
+
+The first line of the loop has a typo, `titel` instead of `title`. The second one works only until someone adds a book that is not out yet: its `published_at` is `null` and the page ends with an error. Your editor warns you about neither, because it does not know the columns. PHPStan does not know them either, so it reports every column as an undefined property, even the ones you spelled correctly.
+
+Now let's add an entity. It is a class with a comment that lists what is in the row:
+
+```php
+/**
+ * @property-read int $id
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read string $title
+ * @property-read float $price
+ * @property-read ?string $genre
+ * @property-read ?string $note
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+The loop has not changed, but PHPStan with the [extension for Nette |#PHPStan] now finds both bugs in it, before you run it for the first time:
+
+```
+Access to an undefined property App\Entity\BookRow::$titel.
+Cannot call method format() on Nette\Utils\DateTime|null.
+```
+
+People used to write types mainly for code completion. Today they matter even more, because an AI agent helps you with the code. It cannot read the columns of a table from PHP code, so without an entity it guesses: it tries `$book->name` or `$book->release_date`. With an entity, it has the names and types in one short file. And if it still gets something wrong, PHPStan returns the error and the agent fixes it before the code reaches you.
+
+
+Your First Entity
+=================
+
+Explorer needs to know where to find your classes. Tell it in the [database configuration |configuration] with the `mapping` key (or [directly in PHP |#Custom Mapping] if you do not use the configuration):
+
+```neon
+database:
+	dsn: ...
+	mapping:
+		tables: App\Entity\*Row
+```
+
+The asterisk is replaced by the table name in PascalCase: the rows of the `book` table become `App\Entity\BookRow` objects, the rows of `book_tag` become `App\Entity\BookTagRow` objects. A schema prefix such as `public.` is left out.
+
+Put the classes in the `app/Entity` directory. An entity is an ordinary subclass of `ActiveRow` and it can start out empty:
+
+```php
+// app/Entity/BookRow.php
+namespace App\Entity;
+
+use Nette\Database\Table\ActiveRow;
+
+final class BookRow extends ActiveRow
+{
+}
+```
+
+And that's all. From now on, `$explorer->table('book')->get(1)` returns a `BookRow`, and you get objects of the same class from `foreach`, `fetch()` or `insert()` and through relations from other tables. You keep working with the row the way you are used to: [Explorer |explorer] can still do everything it could before.
+
+A table without a class of its own still returns `ActiveRow`. So you can start with a single table and the rest of the application will not notice.
+
+.[note]
+You have created the class and the rows are still `ActiveRow`? If your classes are loaded only by [RobotLoader |robot-loader:], delete the `temp/cache` directory. RobotLoader also remembers which classes it did not find.
+
+
+Your Own Rules for Class Names
+------------------------------
+
+One rule may not suit all tables. In that case, list them. The asterisk works in the table name as well:
+
+```neon
+database:
+	mapping:
+		tables:
+			people: App\Entity\PersonRow
+			forum_*: App\Forum\*Row     # forum_post → App\Forum\PostRow
+			*: App\Entity\*Row          # all other tables
+```
+
+An exact table name always wins; the patterns are tried in the order you write them.
+
+The list is also useful when you name your tables in the plural. Nette does not derive the singular from it, so without the first rule the rows of the `people` table would belong to a `PeopleRow` class.
+
+
+Columns as Properties
+=====================
+
+Columns are described by `@property-read` annotations in the comment above the class. Each has a type and a name:
+
+```php
+/**
+ * @property-read int $id
+ * @property-read string $title
+ * @property-read float $price
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+`@property-read` is a standard phpDoc tag for a property that can only be read. That is why editors, static analysis and AI agents all understand it. It has no effect on the running program: the values still come from the database and the comment says what they are.
+
+- The type is that of the value in PHP. A `DECIMAL(10, 2)` column is therefore `float` and `DATETIME` is a date object, see [type conversion |type-conversion].
+- A column that can contain `null` has a question mark before its type.
+- The row is read-only. Values are changed by the [update() |explorer#ActiveRow::update] method, not by assigning to `$book->title`.
+
+Copying the columns by hand would be a chore, and the list would be out of date after the first migration. That is what the generator is for. This command creates classes for all tables at once: .{data-version:3.3.1}
+
+```shell
+php vendor/nette/database/tools/generate-entities.php bin/explorer.php app/Entity
+```
+
+The `bin/explorer.php` file has a few lines and gives the generator your database connection. How to write it, and why you can safely run the generator on classes with your own code, is explained on the [Entity Generator |entity-generator] page.
+
+
+Relations
+=========
+
+Explorer can follow a foreign key to the related row: `$book->author` returns the author according to the `author_id` column. In an entity, such a relation has a type too:
+
+```php
+/**
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+The type is not lost even when you move on to another row. It is clear that `$book->author->name` is a string, because the `AuthorRow` class says so.
+
+A relation has a question mark when its column has one. Every book has an author but only some have a translator, so PHPStan warns you when you forget `?->`:
+
+```php
+echo $book->author->name;
+echo $book->translator?->name;
+```
+
+When does the property for a relation exist? When the column has a foreign key that leads to the primary key of a table. Its name is the name of that column without the final `_id`. And if the table also has an ordinary column of the same name, the column wins and you ask for the related row with the [ref() |explorer#Accessing the Parent Table] method.
+
+
+Relations in the Opposite Direction
+-----------------------------------
+
+The [related() |explorer#Accessing the Child Table] method leads from an author to their books. Wrap it in a method with a descriptive name:
+
+```php
+use Nette\Database\Table\ActiveRow;
+use Nette\Database\Table\GroupedSelection;
+
+/**
+ * @property-read int $id
+ * @property-read string $name
+ * @property-read ?\Nette\Utils\DateTime $born
+ */
+final class AuthorRow extends ActiveRow
+{
+	/** @return GroupedSelection<BookRow> */
+	public function getBooks(): GroupedSelection
+	{
+		return $this->related('book.author_id');
+	}
+
+	/** @return GroupedSelection<BookRow> */
+	public function getTranslations(): GroupedSelection
+	{
+		return $this->related('book.translator_id');
+	}
+}
+```
+
+Whoever calls the method does not have to know which column joins the tables. Moreover, `GroupedSelection<BookRow>` in the `@return` annotation says which rows the selection contains, so you know the type inside a loop as well. And because the method returns a selection rather than an array, you can still sort it or narrow it down:
+
+```php
+foreach ($author->getBooks()->order('published_at DESC') as $book) {
+	echo $book->title;   // $book is a BookRow
+}
+```
+
+
+Your Own Methods
+================
+
+Types are only half of the benefit. The other half comes when the entity starts answering questions about its row:
+
+```php
+final class BookRow extends ActiveRow
+{
+	public function isPublished(): bool
+	{
+		return $this->published_at !== null
+			&& $this->published_at <= new \DateTime;
+	}
+
+	/** @return GroupedSelection<BookTagRow> */
+	public function getBookTags(): GroupedSelection
+	{
+		return $this->related('book_tag');
+	}
+
+	/** @return list<string> */
+	public function getTagNames(): array
+	{
+		$names = [];
+		foreach ($this->getBookTags() as $bookTag) {
+			$names[] = $bookTag->tag->name;
+		}
+
+		return $names;
+	}
+}
+```
+
+What exactly "a published book" means is now written down once. You do not repeat it in every template and presenter, and when the rule changes, you edit a single method.
+
+What belongs in an entity and what does not? Look at what the method needs to do its job:
+
+- **It belongs there** if it can do with its own columns and related rows: `isPublished()`, `getTagNames()`, a price after discount. So do constants, such as `AuthorRow::Anonymous` with the ID of a row your code refers to.
+- **It does not belong there** if it needs a service: sending an e-mail, the logged-in user, translations, the API of a carrier. That is a job for the [classes of your model |application:directory-structure], which receive the entity as a parameter.
+
+This line is a practical one. Rows are created by Explorer, so you have no way to pass a service to them anyway. It keeps the entity simple and usable anywhere.
+
+
+Column Values in an Enum
+------------------------
+
+The `genre` column contains only a few known values. Name them in an enum stored next to the entity:
+
+```php
+// app/Entity/Genre.php
+namespace App\Entity;
+
+enum Genre: string
+{
+	case Novel = 'novel';
+	case Poetry = 'poetry';
+	case Drama = 'drama';
+
+	public function getLabel(): string
+	{
+		return match ($this) {
+			self::Novel => 'novel',
+			self::Poetry => 'poetry',
+			self::Drama => 'drama',
+		};
+	}
+}
+```
+
+Then make the type of the column more precise in the entity with `value-of<Genre>`, which means "one of the values of the `Genre` enum":
+
+```php
+/**
+ * @property-read ?value-of<Genre> $genre
+ */
+```
+
+The property still holds a string, just as the database returned it. But PHPStan knows which strings are possible, and it reports the condition `$book->genre === 'poem'`, because it can never be true. The more precise type stays there even after you run the generator again.
+
+Would you like the property to give you the enum itself? That is what [property hooks |#Property Hooks] can do.
+
+
+Entities in Your Application
+============================
+
+The `get()` method is shared by all tables, so its return type in PHP is `?ActiveRow`. It does give you a `BookRow`, but your editor has no way of knowing. The remedy is simple: write your queries in a model class and give its methods the exact type.
+
+```php
+namespace App\Model;
+
+use App\Entity\BookRow;
+use Nette\Database\Explorer;
+use Nette\Database\Table\Selection;
+
+final class BookFacade
+{
+	public function __construct(
+		private Explorer $explorer,
+	) {
+	}
+
+	public function getBook(int $id): ?BookRow
+	{
+		return $this->explorer->table('book')->get($id);
+	}
+
+	/** @return Selection<BookRow> */
+	public function getPublishedBooks(): Selection
+	{
+		return $this->explorer->table('book')
+			->where('published_at <= ?', new \DateTime)
+			->order('published_at DESC');
+	}
+}
+```
+
+From now on, the type travels with the row. From the model to the presenter:
+
+```php
+public function renderShow(int $id): void
+{
+	$book = $this->books->getBook($id);   // BookRow or null
+	if (!$book) {
+		$this->error('Book not found');
+	}
+
+	$this->template->book = $book;
+}
+```
+
+And from the presenter to the template, where the `{varType}` tag reminds your editor of it:
+
+```latte
+{varType App\Entity\BookRow $book}
+
+<h1>{$book->title}</h1>
+<p>{$book->author->name}</p>
+<p n:if="$book->isPublished()">Published on {$book->published_at|date:'j. n. Y'}</p>
+```
+
+You can also write the types of all template variables at once into a [template class |application:templates#Type-Safe Templates].
+
+On top of that, PHP itself checks the return type. If the mapping stopped working, for example after you rename a class, `getBook()` fails with an error right there and a row without your methods gets no further into the application.
+
+
+camelCase Properties
+====================
+
+Databases usually name columns in snake_case (`published_at`), while PHP code uses camelCase (`publishedAt`). Turn on the translation and you no longer have to switch between the two:
+
+```neon
+database:
+	mapping:
+		tables: App\Entity\*Row
+		camelCase: true
+```
+
+```php
+$book = $explorer->table('book')->get(1);
+echo $book->publishedAt?->format('j. n. Y');   // reads the column published_at
+
+$book->update([
+	'publishedAt' => new DateTime,   // writes the column published_at
+]);
+
+$explorer->table('book')
+	->where('publishedAt > ?', $since)   // WHERE published_at > ...
+	->order('publishedAt DESC');         // ORDER BY published_at DESC
+```
+
+The annotations in the entity are then in camelCase too, that is `$publishedAt` and `$authorId`. The generator writes them that way.
+
+The same goes for relations with more words in their name: the `next_volume_id` column with the next volume of a book corresponds to `$book->nextVolume`. .{data-version:3.3.1}
+
+The translation works wherever you work with the columns of a table: in reading rows, in the keys of `toArray()`, in the data of `insert()`, `insertMany()` and `update()`, and in column names inside `where()`, `order()`, `select()`, `group()` and other methods of a selection. The original names such as `published_at` keep working too. Only two things are written as in the database:
+
+- SQL you write yourself in `$explorer->query()`,
+- the name of a relation or table before a dot, that is `where('next_volume.publishedAt > ?', $since)`.
+
+For the translation to work both ways, the database must have its columns in snake_case. Explorer checks this for all tables whenever it reads the database structure, and a column that breaks the rule throws an exception naming it. Typically it is a column with an uppercase letter, or one with an underscore before a digit, such as `address_2`: digits have no uppercase form, so `address2` would translate back to `address2`. Map such columns by hand with `except`:
+
+```neon
+database:
+	mapping:
+		camelCase: true
+		except:
+			address2: address_2   # property: column
+```
+
+.[note]
+Explorer checks the mapping only when it builds the cache of the database structure. After you change the mapping configuration, clear the cache, just as you do after changing the schema.
+
+
+Property Hooks
+==============
+
+An annotation describes a type. A property hook, new in PHP 8.4, also enforces it at runtime and can convert the value on the way. You will appreciate it most on a column that should give you an enum:
+
+```php
+final class BookRow extends ActiveRow
+{
+	public ?Genre $genre { get => $this->enum(Genre::class, 'genre'); }
+	public string $title { get => $this->column('title'); }
+}
+```
+
+A hook is code that PHP runs when the property is read. There are two methods you can use in it:
+
+- `column()` returns the value of the column as it is,
+- `enum()` turns it into a case of the given enum and leaves `null` alone.
+
+Both take the name of the column as the database knows it, even with camelCase turned on.
+
+Instead of a string you now hold a `Genre` with all its methods. And you can use the enum in a condition as well:
+
+```php
+echo $book->genre?->getLabel();     // novel
+
+$novels = $explorer->table('book')
+	->where('genre', Genre::Novel);   // WHERE genre = 'novel'
+```
+
+A value the enum does not know will not slip through. The exception takes you right to the spot:
+
+```
+Cannot convert value 'novell' of column 'book.genre' to enum App\Entity\Genre.
+```
+
+Properties with a hook are read-only as well, and they are read through Explorer, which still remembers the columns you use and selects only those next time.
+
+Do you have to write a hook for every column? No. An annotation is enough and the generator writes it for you. Add a hook where you want an enum or a type checked at runtime. Such a column no longer needs an annotation: the generator recognizes it and skips it.
+
+A hook also describes a value that is not a column of the table, such as an alias from the `select()` method:
+
+```php
+final class AuthorRow extends ActiveRow
+{
+	public int $book_count { get => $this->column('book_count'); }
+}
+
+$authors = $explorer->table('author')
+	->select('author.*, COUNT(:book(author_id).id) AS book_count')
+	->group('author.id');
+```
+
+.[note]
+PHPStan accepts property hooks only if your project requires PHP 8.4. Check that your `composer.json` says `"php": ">= 8.4"`.
+
+
+PHPStan
+=======
+
+PHPStan does not read the configuration of your application, so you have to repeat the mapping for it. Install [PHPStan Rules |tools:phpstan-rules] and copy the `mapping` section into `phpstan.neon`, including the `camelCase` option if you use it:
+
+```neon
+parameters:
+	nette:
+		database:
+			mapping:
+				tables: App\Entity\*Row
+```
+
+PHPStan then recognizes the row class from the table name alone: `$explorer->table('book')->get(1)` is `BookRow|null` for it. The types also hold through `related()`, `ref()` and `insert()`, see the [documentation of the extension |tools:phpstan-rules#Database] for details.
+
+
+Custom Mapping
+==============
+
+When the rules above do not fit your project, write your own mapping. It is a class implementing the [api:Nette\Database\EntityMapping] interface:
+
+```php
+interface EntityMapping
+{
+	function getClassName(string $table): ?string;
+	function getPropertyName(string $name): string;
+	function getColumnName(string $name): string;
+}
+```
+
+- `getClassName()` returns the row class for a table, or `null` to keep `ActiveRow`.
+- `getPropertyName()` translates a column name to a property name and `getColumnName()` does the opposite. To leave names as they are, return the argument unchanged.
+
+In an application with a DI container, pass the mapping to the Explorer service:
+
+```neon
+services:
+	database.default.explorer:
+		arguments:
+			entityMapping: App\Model\MyEntityMapping()
+```
+
+When you create `Explorer` yourself, it is its fifth argument:
+
+```php
+$explorer = new Nette\Database\Explorer(
+	$connection,
+	$structure,
+	$conventions,
+	$cacheStorage,
+	new App\Model\MyEntityMapping,
+);
+```
+
+The mapping with an asterisk is passed the same way if you do not use the configuration: `new Nette\Database\DefaultEntityMapping(['*' => 'App\Entity\*Row'], camelCase: true)`.
+
+{{maintitle: Nette Database Entities: Typed Row Classes for Your Tables}}
+{{description: Give database columns real PHP types. Entities in Nette Database tell your editor, PHPStan and AI agent what is in a row, and give your own methods a home.}}

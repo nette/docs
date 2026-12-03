@@ -15,7 +15,7 @@ try {
 		'action' => 'delete'
 	]);
 	$database->commit();
-} catch (\Exception $e) {
+} catch (\Throwable $e) {
 	$database->rollBack();
 	throw $e;
 }
@@ -35,6 +35,8 @@ $database->transaction(function ($database) use ($id) {
 
 Calls to `transaction()` can be nested, which makes it easy to compose methods that each manage their own transaction. Only the outermost transaction is actually sent to the database as `BEGIN`/`COMMIT`; inner calls merely track the nesting depth. Calling `beginTransaction()`, `commit()`, or `rollBack()` manually inside a `transaction()` callback throws a `LogicException`.
 
+The `isInTransaction()` method tells you whether a transaction is currently running, which comes in handy when a method may only be called inside one. .{data-version:3.3.0}
+
 The `transaction()` method can also return values:
 
 ```php
@@ -43,6 +45,51 @@ $count = $database->transaction(function ($database) {
 	return $result->getRowCount(); // returns the number of updated rows
 });
 ```
+
+
+Automatic Retry .{data-version:3.3.0}
+=====================================
+
+Some failures are transient, such as a deadlock or a lock-wait timeout. They typically resolve simply by trying the operation again. The `transaction()` method accepts an `$attempts` parameter that automatically replays the whole callback when such a failure occurs:
+
+```php
+$database->transaction(function ($database) {
+	$database->query('UPDATE accounts SET balance = balance - ? WHERE id = ?', 100, 1);
+	$database->query('UPDATE accounts SET balance = balance + ? WHERE id = ?', 100, 2);
+}, attempts: 3);
+```
+
+A retry is triggered only by exceptions implementing the marker interface `Nette\Database\RetryableException`. Out of the box these are `DeadlockException` and `LockTimeoutException`. You can mark your own transient errors (for example optimistic-lock conflicts) with this interface to opt them into automatic retries as well.
+
+The callback must be **idempotent**, since it can be executed multiple times. In practice this rules out side effects that compound on repetition:
+
+- Sending an e-mail or push notification.
+- Calling an external paid API (payment, SMS, third-party service).
+- Mutating PHP-level state that persists across attempts (counters, cached arrays, file writes).
+
+Only the outermost transaction performs retries; nested `transaction()` calls just let the exception bubble up to the outer one, which honors its own `$attempts` setting.
+
+.[caution]
+Nested `transaction()` calls in Nette Database use depth counting, not database savepoints. The inner call does **not** create an independent rollback boundary — every query issued by the outer or inner callback belongs to the same physical transaction. If an inner block throws and the outer catches it, the inner writes are still pending until the outer commits or rolls back.
+
+The retry also covers failures during `beginTransaction()` and `commit()`, not just the callback body. This matters for PostgreSQL `SERIALIZABLE` isolation, where a serialization failure (SQLSTATE `40001`) typically surfaces only at commit time.
+
+When all attempts are exhausted, `transaction()` rethrows the **last** exception. Wrap the call in your own `try`/`catch` if you need to surface a friendly error or fall back to a different path.
+
+
+Backoff Between Retries
+-----------------------
+
+By default, retries fire immediately one after another. Under load this can intensify the contention you are trying to escape. Subscribe to the `$onRetry` event to insert a short delay between attempts:
+
+```php
+$connection->onRetry[] = function (Connection $connection, int $attempt, RetryableException $exception): void {
+	// exponential backoff with jitter: ~10-30 ms × attempt
+	usleep(random_int(10_000, 30_000) * $attempt);
+};
+```
+
+The handler receives the `Connection`, the number of the failed attempt (1, 2, …) and the exception that caused the retry. It runs after the rollback and before the next iteration starts. When using `Explorer`, attach the handler to the underlying connection: `$explorer->getConnection()->onRetry[]`.
 
 {{maintitle: PHP Database Transactions in Nette Database}}
 {{description: Run several operations as one: either all succeed or none do. Use beginTransaction(), commit() and rollBack(), or the simpler transaction() with a callback.}}

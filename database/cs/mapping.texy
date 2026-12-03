@@ -1,0 +1,539 @@
+Entity .{data-version:3.3.0}
+****************************
+
+<div class=perex>
+
+Databáze přesně ví, že cena knihy je desetinné číslo a že datum vydání může chybět. PHP o tom nemá tušení. Entita mu to řekne: je to vaše vlastní třída pro řádky jedné tabulky, ve které má každý sloupec své jméno a typ. Co tím získáte?
+
+- editor vám napovídá sloupce i vazby a ukáže u nich typ
+- [PHPStan |tools:phpstan-rules], který hledá chyby bez spuštění kódu, najde překlep v názvu sloupce i zapomenutý `null`
+- AI agent si sloupce přečte a nemusí je hádat
+- vaše vlastní metody mají kde bydlet, třeba `$book->isPublished()`
+
+Seznam sloupců přitom nepíšete ručně. Vytvoří ho [generátor entit |entity-generator] podle databáze a po každé migraci ho zase srovná.
+
+</div>
+
+
+Proč mít sloupce s typy
+=======================
+
+Vezměme knihkupectví s tabulkami, které znáte z kapitoly [Explorer |explorer#Vazby mezi tabulkami]: autoři `author`, knihy `book`, štítky `tag` a vazební tabulka `book_tag`. Knihy vypadají takhle:
+
+```sql
+CREATE TABLE book (
+	id INTEGER PRIMARY KEY,
+	author_id INTEGER NOT NULL,
+	translator_id INTEGER,
+	title VARCHAR(200) NOT NULL,
+	price DECIMAL(10, 2) NOT NULL,
+	genre VARCHAR(20),
+	note TEXT,
+	published_at DATETIME,
+	FOREIGN KEY (author_id) REFERENCES author (id),
+	FOREIGN KEY (translator_id) REFERENCES author (id)
+);
+```
+
+Explorer bez dalšího nastavení vrací každý řádek jako objekt [ActiveRow |api:Nette\Database\Table\ActiveRow], a ten může obsahovat cokoliv. Tenhle kód proto vypadá v pořádku, jenže jsou v něm dvě chyby:
+
+```php
+foreach ($explorer->table('book') as $book) {
+	echo $book->titel;
+	echo $book->published_at->format('j. n. Y');
+}
+```
+
+Na prvním řádku cyklu je překlep, `titel` místo `title`. Druhý funguje jen do chvíle, než v tabulce přibude kniha, která ještě nevyšla: ta má v `published_at` hodnotu `null` a stránka skončí chybou. Editor vás na nic z toho neupozorní, protože sloupce nezná. A PHPStan je nezná taky, takže jako neznámou vlastnost hlásí každý sloupec, i ten správně napsaný.
+
+Teď přidáme entitu. Je to třída s komentářem, který vyjmenovává, co v řádku je:
+
+```php
+/**
+ * @property-read int $id
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read string $title
+ * @property-read float $price
+ * @property-read ?string $genre
+ * @property-read ?string $note
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+Kód s cyklem zůstal stejný, ale PHPStan s [rozšířením pro Nette |#PHPStan] v něm teď najde obě chyby, a to ještě předtím, než ho poprvé spustíte:
+
+```
+Access to an undefined property App\Entity\BookRow::$titel.
+Cannot call method format() on Nette\Utils\DateTime|null.
+```
+
+Dřív se typy psaly hlavně kvůli napovídání v editoru. Dnes na nich záleží ještě víc, protože s kódem pomáhá AI agent. Ten sloupce tabulky z PHP kódu nevyčte, a tak je bez entity odhaduje: zkusí `$book->name` nebo `$book->release_date`. S entitou má názvy i typy před očima v jednom krátkém souboru. A když se přesto splete, PHPStan mu chybu vrátí a agent ji opraví dřív, než se kód dostane k vám.
+
+
+První entita
+============
+
+Explorer potřebuje vědět, kde vaše třídy najde. Řeknete mu to v [konfiguraci databáze |configuration] klíčem `mapping` (nebo [přímo v PHP |#Vlastní mapování], když konfiguraci nepoužíváte):
+
+```neon
+database:
+	dsn: ...
+	mapping:
+		tables: App\Entity\*Row
+```
+
+Hvězdička se nahradí názvem tabulky v PascalCase: řádky tabulky `book` budou objekty třídy `App\Entity\BookRow`, řádky tabulky `book_tag` objekty `App\Entity\BookTagRow`. Prefix schématu, třeba `public.`, se vynechá.
+
+Třídy ukládejte do adresáře `app/Entity`. Entita je obyčejný potomek `ActiveRow` a na začátku může být klidně prázdná:
+
+```php
+// app/Entity/BookRow.php
+namespace App\Entity;
+
+use Nette\Database\Table\ActiveRow;
+
+final class BookRow extends ActiveRow
+{
+}
+```
+
+A to je vše. `$explorer->table('book')->get(1)` odteď vrací `BookRow` a objekty téže třídy dostanete i z `foreach`, `fetch()` nebo `insert()` a přes vazby z jiných tabulek. S řádkem pracujete dál tak, jak jste zvyklí: [Explorer |explorer] umí všechno, co uměl.
+
+Tabulka, která svou třídu nemá, vrací dál `ActiveRow`. Můžete tedy začít jedinou tabulkou a zbytek aplikace si ničeho nevšimne.
+
+.[note]
+Třídu jste vytvořili, a řádky jsou pořád `ActiveRow`? Pokud vám třídy načítá jen [RobotLoader |robot-loader:], smažte adresář `temp/cache`. RobotLoader si totiž pamatuje i to, které třídy nenašel.
+
+
+Vlastní pravidla pro názvy tříd
+-------------------------------
+
+Jedno pravidlo nemusí vyhovovat všem tabulkám. V tom případě je vyjmenujte. Hvězdička funguje i v názvu tabulky:
+
+```neon
+database:
+	mapping:
+		tables:
+			people: App\Entity\PersonRow
+			forum_*: App\Forum\*Row     # forum_post → App\Forum\PostRow
+			*: App\Entity\*Row          # všechny ostatní tabulky
+```
+
+Přesný název tabulky má vždy přednost, vzory se zkoušejí v pořadí, v jakém je napíšete.
+
+Výčet se hodí i tehdy, když pojmenováváte tabulky v množném čísle. Nette z něj jednotné číslo neodvozuje, takže bez prvního pravidla by řádky tabulky `people` patřily třídě `PeopleRow`.
+
+
+Sloupce jako vlastnosti
+=======================
+
+Sloupce popisují anotace `@property-read` v komentáři nad třídou. Každá má typ a název:
+
+```php
+/**
+ * @property-read int $id
+ * @property-read string $title
+ * @property-read float $price
+ * @property-read ?\Nette\Utils\DateTime $published_at
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+`@property-read` je standardní značka phpDoc pro vlastnost, která jde jen číst. Rozumějí jí proto editory, statická analýza i AI agenti. Na běh programu vliv nemá: hodnoty dál přicházejí z databáze a komentář říká, jaké jsou.
+
+- Typ odpovídá hodnotě v PHP. Sloupec `DECIMAL(10, 2)` je tedy `float` a `DATETIME` objekt s datem, viz [konverze typů |type-conversion].
+- Sloupec, který může obsahovat `null`, má před typem otazník.
+- Řádek je jen ke čtení. Hodnoty mění metoda [update() |explorer#ActiveRow::update], ne přiřazení do `$book->title`.
+
+Opisovat sloupce ručně by byla otrava a po první migraci by seznam přestal platit. Od toho je tu generátor. Tenhle příkaz vytvoří třídy pro všechny tabulky najednou: .{data-version:3.3.1}
+
+```shell
+php vendor/nette/database/tools/generate-entities.php bin/explorer.php app/Entity
+```
+
+Soubor `bin/explorer.php` má pár řádků a předá generátoru vaše připojení k databázi. Jak ho napsat a proč generátor můžete bez obav pustit i na třídy s vlastním kódem, se dočtete na stránce [Generátor entit |entity-generator].
+
+
+Vazby
+=====
+
+Explorer umí přes cizí klíč přejít na související řádek: `$book->author` vrátí autora podle sloupce `author_id`. V entitě má svůj typ i taková vazba:
+
+```php
+/**
+ * @property-read int $author_id
+ * @property-read ?int $translator_id
+ * @property-read AuthorRow $author
+ * @property-read ?AuthorRow $translator
+ */
+final class BookRow extends ActiveRow
+{
+}
+```
+
+Typ se tak neztratí, ani když přejdete k dalšímu řádku. U `$book->author->name` je jasné, že jde o řetězec, protože to říká třída `AuthorRow`.
+
+Otazník má vazba tehdy, když ho má její sloupec. Autora má každá kniha, překladatele jen některá, a tak vás PHPStan upozorní, když zapomenete na `?->`:
+
+```php
+echo $book->author->name;
+echo $book->translator?->name;
+```
+
+Kdy vlastnost pro vazbu existuje? Když má sloupec cizí klíč, který vede na primární klíč nějaké tabulky. Jmenuje se jako tento sloupec bez koncového `_id`. A pokud má tabulka i obyčejný sloupec stejného jména, přednost má on a na související řádek se zeptáte metodou [ref() |explorer#Přístup k nadřazené tabulce].
+
+
+Vazby opačným směrem
+--------------------
+
+Od autora k jeho knihám vede metoda [related() |explorer#Přístup k podřízené tabulce]. Zabalte ji do metody s výstižným názvem:
+
+```php
+use Nette\Database\Table\ActiveRow;
+use Nette\Database\Table\GroupedSelection;
+
+/**
+ * @property-read int $id
+ * @property-read string $name
+ * @property-read ?\Nette\Utils\DateTime $born
+ */
+final class AuthorRow extends ActiveRow
+{
+	/** @return GroupedSelection<BookRow> */
+	public function getBooks(): GroupedSelection
+	{
+		return $this->related('book.author_id');
+	}
+
+	/** @return GroupedSelection<BookRow> */
+	public function getTranslations(): GroupedSelection
+	{
+		return $this->related('book.translator_id');
+	}
+}
+```
+
+Kdo metodu volá, nemusí vědět, přes který sloupec jsou tabulky spojené. Zápis `GroupedSelection<BookRow>` v anotaci `@return` navíc říká, jaké řádky výběr obsahuje, takže typ znáte i uvnitř cyklu. A protože metoda vrací výběr, a ne pole, můžete ho ještě seřadit nebo zúžit:
+
+```php
+foreach ($author->getBooks()->order('published_at DESC') as $book) {
+	echo $book->title;   // $book je BookRow
+}
+```
+
+
+Vlastní metody
+==============
+
+Typy jsou jen polovina užitku. Druhá přijde ve chvíli, kdy entita začne na otázky o svém řádku odpovídat sama:
+
+```php
+final class BookRow extends ActiveRow
+{
+	public function isPublished(): bool
+	{
+		return $this->published_at !== null
+			&& $this->published_at <= new \DateTime;
+	}
+
+	/** @return GroupedSelection<BookTagRow> */
+	public function getBookTags(): GroupedSelection
+	{
+		return $this->related('book_tag');
+	}
+
+	/** @return list<string> */
+	public function getTagNames(): array
+	{
+		$names = [];
+		foreach ($this->getBookTags() as $bookTag) {
+			$names[] = $bookTag->tag->name;
+		}
+
+		return $names;
+	}
+}
+```
+
+Co přesně znamená "vydaná kniha", je teď napsané jednou. Neopisujete to do každé šablony a každého presenteru, a až se pravidlo změní, upravíte jedinou metodu.
+
+Co do entity patří, a co už ne? Řiďte se tím, co metoda potřebuje ke své práci:
+
+- **Patří tam všechno**, co si vystačí s vlastními sloupci a souvisejícími řádky: `isPublished()`, `getTagNames()`, cena po slevě. A také konstanty, například `AuthorRow::Anonymous` s ID řádku, na který se kód odvolává.
+- **Nepatří tam nic**, co potřebuje službu: odeslání e-mailu, přihlášený uživatel, překlady, API dopravce. To je práce pro [třídy modelu |application:directory-structure], které entitu dostanou jako parametr.
+
+Hranice je to praktická. Řádky vytváří Explorer, takže jim službu ani nemáte jak předat. Entita díky tomu zůstává jednoduchá a dá se použít kdekoliv.
+
+
+Hodnoty sloupce v enumu
+-----------------------
+
+Sloupec `genre` obsahuje jen pár známých hodnot. Pojmenujte je v enumu, který uložíte vedle entity:
+
+```php
+// app/Entity/Genre.php
+namespace App\Entity;
+
+enum Genre: string
+{
+	case Novel = 'novel';
+	case Poetry = 'poetry';
+	case Drama = 'drama';
+
+	public function getLabel(): string
+	{
+		return match ($this) {
+			self::Novel => 'román',
+			self::Poetry => 'poezie',
+			self::Drama => 'drama',
+		};
+	}
+}
+```
+
+V entitě pak typ sloupce zpřesněte zápisem `value-of<Genre>`, tedy "jedna z hodnot enumu `Genre`":
+
+```php
+/**
+ * @property-read ?value-of<Genre> $genre
+ */
+```
+
+Ve vlastnosti je dál řetězec, jak ho vrátila databáze. PHPStan ale ví, které řetězce to mohou být, a podmínku `$book->genre === 'poem'` ohlásí, protože nemůže nikdy platit. Zpřesněný typ zůstane i po dalším spuštění generátoru.
+
+Chcete z vlastnosti dostat rovnou enum? To umí [property hooks |#Property hooks].
+
+
+Entity v aplikaci
+=================
+
+Metoda `get()` je společná pro všechny tabulky, a tak má v PHP návratový typ `?ActiveRow`. Dostanete z ní sice `BookRow`, ale editor se to nedozví. Pomoc je jednoduchá: dotazy pište do modelové třídy a u jejích metod uveďte přesný typ.
+
+```php
+namespace App\Model;
+
+use App\Entity\BookRow;
+use Nette\Database\Explorer;
+use Nette\Database\Table\Selection;
+
+final class BookFacade
+{
+	public function __construct(
+		private Explorer $explorer,
+	) {
+	}
+
+	public function getBook(int $id): ?BookRow
+	{
+		return $this->explorer->table('book')->get($id);
+	}
+
+	/** @return Selection<BookRow> */
+	public function getPublishedBooks(): Selection
+	{
+		return $this->explorer->table('book')
+			->where('published_at <= ?', new \DateTime)
+			->order('published_at DESC');
+	}
+}
+```
+
+Od téhle chvíle putuje typ s řádkem. Z modelu do presenteru:
+
+```php
+public function renderShow(int $id): void
+{
+	$book = $this->books->getBook($id);   // BookRow nebo null
+	if (!$book) {
+		$this->error('Kniha nenalezena');
+	}
+
+	$this->template->book = $book;
+}
+```
+
+A z presenteru do šablony, kde ho editoru připomene značka `{varType}`:
+
+```latte
+{varType App\Entity\BookRow $book}
+
+<h1>{$book->title}</h1>
+<p>{$book->author->name}</p>
+<p n:if="$book->isPublished()">Vyšlo {$book->published_at|date:'j. n. Y'}</p>
+```
+
+Typy všech proměnných šablony můžete zapsat i najednou do [třídy šablony |application:templates#Typově bezpečné šablony].
+
+Návratový typ navíc hlídá samo PHP. Kdyby mapování přestalo platit, třeba po přejmenování třídy, skončí `getBook()` chybou hned na místě a řádek bez vašich metod se dál do aplikace nedostane.
+
+
+Vlastnosti v camelCase
+======================
+
+Databáze obvykle pojmenovávají sloupce v snake_case (`published_at`), kdežto PHP kód používá camelCase (`publishedAt`). Zapněte překlad a mezi oběma zápisy už přepínat nemusíte:
+
+```neon
+database:
+	mapping:
+		tables: App\Entity\*Row
+		camelCase: true
+```
+
+```php
+$book = $explorer->table('book')->get(1);
+echo $book->publishedAt?->format('j. n. Y');   // čte sloupec published_at
+
+$book->update([
+	'publishedAt' => new DateTime,   // zapíše do sloupce published_at
+]);
+
+$explorer->table('book')
+	->where('publishedAt > ?', $since)   // WHERE published_at > ...
+	->order('publishedAt DESC');         // ORDER BY published_at DESC
+```
+
+V camelCase jsou pak i anotace v entitě, tedy `$publishedAt` a `$authorId`. Generátor je tak rovnou napíše.
+
+Totéž platí pro vazby, jejichž název má víc slov: sloupci `next_volume_id` s dalším dílem knihy odpovídá `$book->nextVolume`. .{data-version:3.3.1}
+
+Překlad funguje všude, kde pracujete se sloupci tabulky: při čtení řádků, v klíčích `toArray()`, v datech pro `insert()`, `insertMany()` a `update()` i v názvech sloupců uvnitř `where()`, `order()`, `select()`, `group()` a dalších metod výběru. Původní názvy jako `published_at` fungují dál. Podle databáze se píšou jen dvě věci:
+
+- SQL, které sami napíšete do `$explorer->query()`,
+- název vazby nebo tabulky před tečkou, tedy `where('next_volume.publishedAt > ?', $since)`.
+
+Aby překlad fungoval oběma směry, musí mít databáze sloupce v snake_case. Explorer to kontroluje u všech tabulek pokaždé, když načítá strukturu databáze, a sloupec, který pravidlo porušuje, vyhodí výjimku s jeho názvem. Typicky jde o sloupec s velkým písmenem nebo s podtržítkem před číslicí, třeba `address_2`: číslice nemají velkou podobu, takže `address2` by se přeložilo zpátky na `address2`. Takové sloupce namapujte ručně pomocí `except`:
+
+```neon
+database:
+	mapping:
+		camelCase: true
+		except:
+			address2: address_2   # vlastnost: sloupec
+```
+
+.[note]
+Mapování Explorer kontroluje jen při sestavování cache struktury databáze. Po změně konfigurace mapování proto smažte cache, stejně jako po změně schématu.
+
+
+Property hooks
+==============
+
+Anotace typ popisuje. Property hook, novinka PHP 8.4, ho za běhu i vynutí a hodnotu může cestou převést. Nejvíc ho oceníte u sloupce, ze kterého chcete dostat rovnou enum:
+
+```php
+final class BookRow extends ActiveRow
+{
+	public ?Genre $genre { get => $this->enum(Genre::class, 'genre'); }
+	public string $title { get => $this->column('title'); }
+}
+```
+
+Hook je kód, který PHP provede při čtení vlastnosti. K dispozici v něm máte dvě metody:
+
+- `column()` vrátí hodnotu sloupce tak, jak je,
+- `enum()` ji převede na případ zadaného enumu a `null` nechá být.
+
+Oběma předáváte název sloupce podle databáze, i když máte zapnuté camelCase.
+
+Místo řetězce teď držíte v ruce `Genre` se všemi jeho metodami. A enum můžete použít i v podmínce:
+
+```php
+echo $book->genre?->getLabel();     // román
+
+$novels = $explorer->table('book')
+	->where('genre', Genre::Novel);   // WHERE genre = 'novel'
+```
+
+Hodnota, kterou enum nezná, neprojde bez povšimnutí. Výjimka vás dovede přesně na místo:
+
+```
+Cannot convert value 'novell' of column 'book.genre' to enum App\Entity\Genre.
+```
+
+Vlastnosti s hookem jsou také jen ke čtení a čtou se přes Explorer, který si dál pamatuje, jaké sloupce používáte, a příště načte jen ty.
+
+Musíte psát hook ke každému sloupci? Nemusíte. Anotace stačí a generátor ji napíše za vás. Hook přidejte tam, kde chcete enum nebo typ hlídaný za běhu. Takový sloupec už anotaci nepotřebuje: generátor ho pozná a přeskočí.
+
+Hookem popíšete i hodnotu, která není sloupcem tabulky, například alias z metody `select()`:
+
+```php
+final class AuthorRow extends ActiveRow
+{
+	public int $book_count { get => $this->column('book_count'); }
+}
+
+$authors = $explorer->table('author')
+	->select('author.*, COUNT(:book(author_id).id) AS book_count')
+	->group('author.id');
+```
+
+.[note]
+PHPStan property hooks přijme, jen když váš projekt vyžaduje PHP 8.4. Zkontrolujte, že máte v `composer.json` uvedeno `"php": ">= 8.4"`.
+
+
+PHPStan
+=======
+
+PHPStan konfiguraci aplikace nečte, a tak mu mapování zopakujte. Nainstalujte si [PHPStan Rules |tools:phpstan-rules] a sekci `mapping` zkopírujte do `phpstan.neon`, včetně volby `camelCase`, pokud ji používáte:
+
+```neon
+parameters:
+	nette:
+		database:
+			mapping:
+				tables: App\Entity\*Row
+```
+
+Třídu řádku pak PHPStan pozná už z názvu tabulky: `$explorer->table('book')->get(1)` je pro něj `BookRow|null`. Typy drží i přes `related()`, `ref()` a `insert()`, podrobnosti najdete v [dokumentaci rozšíření |tools:phpstan-rules#Databáze].
+
+
+Vlastní mapování
+================
+
+Když pravidla výše vašemu projektu nesedí, napište si vlastní mapování. Je to třída implementující rozhraní [api:Nette\Database\EntityMapping]:
+
+```php
+interface EntityMapping
+{
+	function getClassName(string $table): ?string;
+	function getPropertyName(string $name): string;
+	function getColumnName(string $name): string;
+}
+```
+
+- `getClassName()` vrací třídu řádků pro tabulku, nebo `null`, pokud má zůstat `ActiveRow`.
+- `getPropertyName()` převádí název sloupce na název vlastnosti a `getColumnName()` naopak. Chcete-li názvy ponechat, vraťte argument beze změny.
+
+V aplikaci s DI kontejnerem mapování předejte službě Exploreru:
+
+```neon
+services:
+	database.default.explorer:
+		arguments:
+			entityMapping: App\Model\MyEntityMapping()
+```
+
+Když `Explorer` vytváříte sami, je to jeho pátý argument:
+
+```php
+$explorer = new Nette\Database\Explorer(
+	$connection,
+	$structure,
+	$conventions,
+	$cacheStorage,
+	new App\Model\MyEntityMapping,
+);
+```
+
+Stejně předáte i mapování s hvězdičkou, když nepoužíváte konfiguraci: `new Nette\Database\DefaultEntityMapping(['*' => 'App\Entity\*Row'], camelCase: true)`.
+
+{{maintitle: Entity v Nette Database: typované třídy pro řádky tabulek}}
+{{description: Dejte sloupcům databáze skutečné PHP typy. Entity v Nette Database napoví editoru, PHPStanu i AI agentovi, co je v řádku, a dají domov vašim metodám.}}

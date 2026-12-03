@@ -111,6 +111,15 @@ $form->addInteger('id', 'ID:')
 	->addRule($form::Range, 'nejvíce %2$d a nejméně %1$d', [5, 10]);
 ```
 
+Výchozí hlášky místo `%d` používají pojmenované zástupné symboly, třeba `%min`, `%max` nebo `%count`, a můžete je použít i ve vlastních hláškách: `'nejméně %min a nejvíce %max'`. Jejich úplný seznam najdete v [konfiguraci |configuration].
+
+Pokud přidáte pravidlo, které už prvek má, se stejným argumentem, nové pravidlo to stávající nahradí. Takhle dáte vlastní hlášku pravidlu, které si metoda jako `addEmail()` přidává sama:
+
+```php
+$form->addEmail('email', 'E-mail:')
+	->addRule($form::Email, 'Tohle nevypadá jako e-mailová adresa.');
+```
+
 
 Podmínky
 ========
@@ -179,7 +188,40 @@ Vlastní pravidla a podmínky
 
 Občas se dostaneme do situace, kdy nám vestavěná validační pravidla v Nette nestačí a potřebujeme data od uživatele validovat po svém. V Nette je to velmi jednoduché!
 
-Metodám `addRule()` či `addCondition()` lze jako první parametr předat libovolný callback. Ten přijímá jako první parametr samotný prvek a vrací boolean hodnotu určující, zda validace proběhla v pořádku. Při přidávání pravidla pomocí `addRule()` je možné zadat i další argumenty, ty jsou pak předány jako druhý parametr.
+Každé vestavěné pravidlo je ve skutečnosti objekt ze jmenného prostoru `Nette\Forms\Validation` a takový objekt můžete metodě `addRule()` předat i přímo. Jeho nastavení se pak zapisuje přehlednými pojmenovanými argumenty:
+
+```php
+use Nette\Forms\Validation;
+
+$form->addText('nickname', 'Přezdívka:')
+	->addRule(new Validation\LengthValidator(min: 3, max: 20));
+```
+
+Vlastní pravidlo je třída, která implementuje rozhraní `Validation\ValueValidator`. Její metoda `validate()` dostane hodnotu a vrátí `null`, pokud je vše v pořádku, nebo objekt `Message` s popisem chyby: jedinečný identifikátor a výchozí text hlášky:
+
+```php
+class ZipCodeValidator implements Validation\ValueValidator
+{
+	public function validate(mixed $value): ?Validation\Message
+	{
+		return preg_match('~^\d{3} ?\d{2}$~', (string) $value)
+			? null
+			: new Validation\Message('app.zipCode', 'Zadejte prosím platné PSČ.');
+	}
+
+	public function getClientRule(): ?Validation\ClientRule
+	{
+		return null; // ověřuje se jen na serveru
+	}
+}
+
+$form->addText('zip', 'PSČ:')
+	->addRule(new ZipCodeValidator);
+```
+
+Díky identifikátoru `app.zipCode` můžete text hlášky změnit v [konfiguraci |configuration] nebo ho přeložit, úplně stejně jako u vestavěných hlášek. Metoda `getClientRule()` říká, jestli se pravidlo ověřuje i v prohlížeči; k ní se dostaneme [níže |#Vlastní pravidla v JavaScriptu].
+
+Pro rychlou jednorázovou kontrolu ani třídu nepotřebujete. Metodám `addRule()` či `addCondition()` lze jako první parametr předat libovolný callback. Ten přijímá jako první parametr samotný prvek a vrací boolean hodnotu určující, zda validace proběhla v pořádku. Při přidávání pravidla pomocí `addRule()` je možné zadat i další argumenty, ty jsou pak předány jako druhý parametr.
 
 Vlastní sadu validátorů tak můžeme vytvořit jako třídu se statickými metodami:
 
@@ -210,13 +252,37 @@ $form->addInteger('num')
 	);
 ```
 
-Vlastní validační pravidla lze přidávat i do JavaScriptu. Podmínkou je, aby pravidlem byla statická metoda. Její název pro JavaScriptový validátor vznikne spojením názvu třídy bez zpětných lomítek `\`, podtržítka `_` a názvu metody. Např. `App\MyValidators::validateDivisibility` zapíšeme jako `AppMyValidators_validateDivisibility` a přidáme do objektu `Nette.validators`:
+
+Vlastní pravidla v JavaScriptu
+------------------------------
+
+Aby se uživatel o chybě dozvěděl hned a ne až po odeslání, může se pravidlo ověřovat i v prohlížeči. Objekt validátoru to oznámí ve své metodě `getClientRule()`: vrátí název JavaScriptového validátoru, jeho argument a hlášku:
+
+```php
+public function getClientRule(): ?Validation\ClientRule
+{
+	return new Validation\ClientRule(
+		'appZipCode',
+		message: new Validation\Message('app.zipCode', 'Zadejte prosím platné PSČ.'),
+	);
+}
+```
+
+Do objektu `Nette.validators` pak přidáme stejnojmennou funkci. Dostane element, argument a hodnotu a vrátí `true`, pokud je hodnota v pořádku:
+
+```js
+Nette.validators.appZipCode = (elem, arg, val) => /^\d{3} ?\d{2}$/.test(val);
+```
+
+I pravidlo zapsané jako callback se dá ověřovat v JavaScriptu, pokud jde o statickou metodu. Její název pro JavaScriptový validátor vznikne spojením názvu třídy bez zpětných lomítek `\`, podtržítka `_` a názvu metody. Např. `App\MyValidators::validateDivisibility` zapíšeme jako `AppMyValidators_validateDivisibility`:
 
 ```js
 Nette.validators['AppMyValidators_validateDivisibility'] = (elem, args, val) => {
 	return val % args === 0;
 };
 ```
+
+Pokud prohlížeč validátor daného názvu nezná, pravidlo prostě přeskočí a ověří se jen na serveru.
 
 
 Událost onValidate
@@ -294,41 +360,30 @@ JavaScriptová validace
 
 Jazyk pro formulování podmínek a pravidel je velice silný. Všechny konstrukce přitom fungují jak na straně serveru, tak i na straně JavaScriptu. Přenáší se v HTML atributech `data-nette-rules` jako JSON. Samotnou validaci pak provádí skript, který odchytí událost formuláře `submit`, projde jednotlivé prvky a vykoná příslušnou validaci.
 
-Tím skriptem je `netteForms.js` a je dostupný z více možných zdrojů:
+Skript se distribuuje jako [npm|https://www.npmjs.com/package/nette-forms] balíček `nette-forms` a do stránky ho dostanete dvěma způsoby.
 
-Skript můžete vložit přímo do HTML stránky ze CDN:
-
-```latte
-<script src="https://unpkg.com/nette-forms@3"></script>
-```
-
-Nebo zkopírovat lokálně do veřejné složky projektu (např. z `vendor/nette/forms/src/assets/netteForms.min.js`):
+Nejjednodušší je vložit ho přímo do HTML stránky ze CDN. Spustí se sám, žádný další kód není potřeba:
 
 ```latte
-<script src="/path/to/netteForms.min.js"></script>
+<script src="https://unpkg.com/nette-forms@4"></script>
 ```
 
-Nebo nainstalovat přes [npm|https://www.npmjs.com/package/nette-forms]:
+Pokud JavaScript sestavujete bundlerem, třeba [Vite |assets:vite], nainstalujte balíček:
 
 ```shell
 npm install nette-forms
 ```
 
-A následně načíst a spustit:
+Pak ho načtěte a spusťte:
 
 ```js
 import netteForms from 'nette-forms';
 netteForms.initOnLoad();
 ```
 
-Alternativně jej můžete načíst přímo ze složky `vendor`:
+Balíček obsahuje také soubor `nette-forms.umd.min.js`, který můžete zkopírovat do veřejné složky projektu a načíst značkou `<script>`, stejně jako ze CDN.
 
-```js
-import netteForms from '../path/to/vendor/nette/forms/src/assets/netteForms.js';
-netteForms.initOnLoad();
-```
-
-Klientskou validaci lze úplně vypnout přidáním atributu `novalidate` k formuláři. Skript `netteForms.js` pak formulář při odeslání nevaliduje a validace probíhá jen na serveru:
+Klientskou validaci lze úplně vypnout přidáním atributu `novalidate` k formuláři. Skript pak formulář při odeslání nevaliduje a validace probíhá jen na serveru:
 
 ```php
 $form->setHtmlAttribute('novalidate');
@@ -346,7 +401,7 @@ $form->addCheckbox('send_it')
 		->toggle('#address-container');
 ```
 
-Tento kód říká, že když je podmínka splněná, tedy když je zaškrtnutý checkbox, bude viditelný HTML element `#address-container`. A obráceně. Prvky formuláře s adresou příjemce tak umístíme do kontejneru s tímto ID a při kliknutí na checkbox se skryjí nebo zobrazí. To zajišťuje skript `netteForms.js`.
+Tento kód říká, že když je podmínka splněná, tedy když je zaškrtnutý checkbox, bude viditelný HTML element `#address-container`. A obráceně. Prvky formuláře s adresou příjemce tak umístíme do kontejneru s tímto ID a při kliknutí na checkbox se skryjí nebo zobrazí. To zajišťuje skript `nette-forms`.
 
 Jako argument metody `toggle()` je možné předat libovolný selektor. Z historických důvodů se řetězec, který začíná písmenem, číslicí nebo podtržítkem a obsahuje jen písmena, číslice, podtržítka, pomlčky, tečky a dvojtečky, chápe jako ID prvku, tedy stejně, jako by mu předcházel znak `#`. Druhý nepovinný parametr umožňuje obrátit chování, tj. pokud bychom použili `toggle('#address-container', false)`, element by se naopak zobrazil pouze tehdy, pokud by checkbox zaškrtnutý nebyl.
 

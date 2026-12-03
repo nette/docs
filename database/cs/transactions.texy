@@ -15,7 +15,7 @@ try {
 		'action' => 'delete'
 	]);
 	$database->commit();
-} catch (\Exception $e) {
+} catch (\Throwable $e) {
 	$database->rollBack();
 	throw $e;
 }
@@ -35,6 +35,8 @@ $database->transaction(function ($database) use ($id) {
 
 Volání `transaction()` lze vnořovat, což usnadňuje skládání metod, z nichž každá spravuje vlastní transakci. Na databázi se jako `BEGIN`/`COMMIT` skutečně pošle jen nejvyšší (vnější) transakce; vnitřní volání pouze počítají hloubku zanoření. Volání `beginTransaction()`, `commit()` nebo `rollBack()` ručně uvnitř callbacku `transaction()` vyhodí `LogicException`.
 
+Zda právě běží transakce, zjistíte metodou `isInTransaction()`, třeba když se nějaká metoda smí volat jen uvnitř transakce. .{data-version:3.3.0}
+
 Metoda `transaction()` může také vracet hodnoty:
 
 ```php
@@ -43,6 +45,51 @@ $count = $database->transaction(function ($database) {
 	return $result->getRowCount(); // vrátí počet aktualizovaných řádků
 });
 ```
+
+
+Automatické opakování .{data-version:3.3.0}
+===========================================
+
+Některé chyby jsou přechodné, třeba deadlock nebo vypršení čekání na zámek. Obvykle stačí operaci zopakovat. Metoda `transaction()` přijímá parametr `$attempts`, který při takové chybě automaticky znovu spustí celý callback:
+
+```php
+$database->transaction(function ($database) {
+	$database->query('UPDATE accounts SET balance = balance - ? WHERE id = ?', 100, 1);
+	$database->query('UPDATE accounts SET balance = balance + ? WHERE id = ?', 100, 2);
+}, attempts: 3);
+```
+
+Opakování se spustí pouze u výjimek implementujících marker interface `Nette\Database\RetryableException`. Ve výchozím stavu sem patří `DeadlockException` a `LockTimeoutException`. Tímto rozhraním můžete označit i vlastní přechodné chyby (například konflikty optimistického zámku) a zapojit je tak do automatického opakování.
+
+Callback musí být **idempotentní**, protože se může spustit vícekrát. V praxi to vylučuje vedlejší efekty, které se opakováním zhoršují:
+
+- Odeslání e-mailu nebo push notifikace.
+- Volání externího placeného API (platby, SMS, služby třetích stran).
+- Změny stavu na úrovni PHP, které přetrvávají mezi pokusy (čítače, cachované pole, zápisy do souborů).
+
+Opakování provádí pouze vnější transakce; vnořená volání `transaction()` výjimku jen propustí dál ke vnější transakci, která se řídí vlastním nastavením `$attempts`.
+
+.[caution]
+Vnořená volání `transaction()` v Nette Database používají počítadlo úrovně zanoření, ne databázové savepointy. Vnitřní volání **nevytváří** samostatnou hranici pro rollback — všechny dotazy z vnitřního i vnějšího callbacku patří do jedné fyzické transakce. Pokud vnitřní blok vyhodí výjimku a vnější ji zachytí, zápisy z vnitřního stále čekají, dokud vnější transakci nepotvrdí nebo nezruší.
+
+Opakování pokrývá nejen tělo callbacku, ale i selhání při `beginTransaction()` a `commit()`. To je důležité pro izolaci `SERIALIZABLE` v PostgreSQL, kde se serializační konflikt (SQLSTATE `40001`) obvykle objeví až při commitu.
+
+Po vyčerpání všech pokusů `transaction()` znovu vyhodí **poslední** výjimku. Pokud chcete zobrazit přátelskou chybovou hlášku nebo přejít na záložní cestu, obalte volání vlastním `try`/`catch`.
+
+
+Backoff mezi pokusy
+-------------------
+
+Ve výchozím stavu se pokusy spouštějí okamžitě po sobě. Pod zátěží to může konflikt, kterému se snažíte vyhnout, ještě prohloubit. Krátkou pauzu mezi pokusy zařadíte přihlášením k události `$onRetry`:
+
+```php
+$connection->onRetry[] = function (Connection $connection, int $attempt, RetryableException $exception): void {
+	// exponenciální backoff s jitterem: ~10-30 ms × pokus
+	usleep(random_int(10_000, 30_000) * $attempt);
+};
+```
+
+Handler dostává `Connection`, číslo neúspěšného pokusu (1, 2, …) a výjimku, kvůli které se opakuje. Spustí se po rollbacku a před zahájením dalšího pokusu. Při použití `Exploreru` připojte handler k podkladovému connection: `$explorer->getConnection()->onRetry[]`.
 
 {{maintitle: Databázové transakce v PHP a Nette Database}}
 {{description: Více operací jako jeden celek: provedou se všechny, nebo žádná. Stačí beginTransaction(), commit() a rollBack(), nebo jednodušší transaction() s callbackem.}}

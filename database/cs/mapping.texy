@@ -1,0 +1,165 @@
+Mapování entit
+**************
+
+.[perex]{data-version:3.3.0}
+Chcete, aby řádky tabulky `product` byly objekty `ProductRow` s vašimi vlastními metodami, sloupce měly skutečné PHP typy a místo `$product->created_at` jste psali `$product->createdAt`? Přesně to dělá mapování entit a stačí na něj pár řádků konfigurace.
+
+Bez něj vrací [Explorer |explorer] každý řádek jako obecný objekt [ActiveRow |api:Nette\Database\Table\ActiveRow] a sloupce čte přes magické vlastnosti, takže ani vaše IDE, ani PHPStan netuší, co řádek obsahuje. S mapováním entit:
+
+- řádky každé tabulky jsou objekty vaší vlastní třídy,
+- sloupce se stanou typovanými vlastnostmi, kterým rozumí IDE i PHPStan,
+- v PHP můžete psát názvy v camelCase, zatímco databáze si ponechá sloupce v snake_case.
+
+
+Vlastní třída pro řádky tabulky
+===============================
+
+Řekněme, že chcete, aby každý řádek tabulky `product` věděl, jestli je produkt skladem. V konfiguraci Exploreru řekněte, kde vaše třídy řádků najde:
+
+```neon
+database:
+	dsn: ...
+	mapping:
+		tables: App\Entity\*Row
+```
+
+Hvězdička se nahradí názvem tabulky v PascalCase: z řádků tabulky `product` budou objekty `App\Entity\ProductRow`, z řádků `order_item` objekty `App\Entity\OrderItemRow`. Prefix schématu, třeba `public.`, se vynechá. Třída je obyčejný potomek `ActiveRow`:
+
+```php
+namespace App\Entity;
+
+use Nette\Database\Table\ActiveRow;
+
+class ProductRow extends ActiveRow
+{
+	public function isInStock(): bool
+	{
+		return $this->stock > 0;
+	}
+}
+```
+
+Teď `$explorer->table('product')->get(1)` vrátí `ProductRow` a můžete volat `$product->isInStock()`. A co tabulka, která vlastní třídu nemá, třeba `order_item`, když `OrderItemRow` nikdy nevytvoříte? Její řádky prostě zůstanou objekty `ActiveRow`, takže třídy píšete jen pro tabulky, kde chcete něco navíc.
+
+Když se tabulky řídí různými pravidly, vyjmenujte je jednotlivě. Hvězdička funguje i v názvu tabulky:
+
+```neon
+database:
+	mapping:
+		tables:
+			product: App\Entity\ProductRow
+			forum_*: App\Forum\*Row     # forum_post → App\Forum\PostRow
+			*: App\Entity\*Row          # všechny ostatní tabulky
+```
+
+Přesný název tabulky má vždy přednost, vzory se zkoušejí v pořadí, v jakém je napíšete.
+
+
+Typované sloupce
+================
+
+Čtení `$product->stock` funguje, ale je to magie: PHP o sloupci nic neví, takže vám ho IDE nenabídne a PHPStan neví, že jde o `int`. PHP 8.4 nabízí lepší cestu: každý sloupec deklarujte jako vlastnost, jejíž hook `get` sloupec přečte.
+
+```php
+namespace App\Entity;
+
+use Nette\Database\Table\ActiveRow;
+
+enum Status: string
+{
+	case Active = 'active';
+	case Hidden = 'hidden';
+}
+
+class ProductRow extends ActiveRow
+{
+	public string $title { get => $this->column('title'); }
+	public int $stock { get => $this->column('stock'); }
+	public ?Status $status { get => $this->enum(Status::class, 'status'); }
+}
+```
+
+Metoda `column()` vrátí hodnotu sloupce, který jí předáte, `enum()` ji navíc převede na případ zadaného enumu a `null` nechá jako `null`. Hodnota, která v enumu svůj případ nemá, vyhodí výjimku s názvem tabulky a sloupce, takže překlep v datech neprojde bez povšimnutí.
+
+Všimněte si, že vlastnosti jsou jen ke čtení. Zápis `$product->title = 'Lamp'` vyhodí chybu, protože řádek se mění metodou `update()`, nikdy přiřazením. Čtení přitom dál prochází Explorerem, který si pamatuje, které sloupce jste použili, a příště načte jen ty.
+
+
+Vlastnosti v camelCase
+======================
+
+Databáze obvykle pojmenovávají sloupce v snake_case (`created_at`), kdežto PHP kód používá camelCase (`createdAt`). Zapněte překlad a mezi oběma zápisy už přepínat nemusíte:
+
+```neon
+database:
+	mapping:
+		tables: App\Entity\*Row
+		camelCase: true
+```
+
+```php
+$product = $explorer->table('product')->get(1);
+echo $product->createdAt;  // čte sloupec created_at
+echo $product->authorId;   // čte sloupec author_id
+
+$product->update([
+	'createdAt' => new DateTime,  // zapíše do sloupce created_at
+]);
+
+$explorer->table('product')
+	->where('createdAt > ?', $since)  // WHERE created_at > ...
+	->order('createdAt DESC');        // ORDER BY created_at DESC
+```
+
+Překlad platí všude, kde pracujete se sloupci tabulky: při čtení řádků, v klíčích `toArray()`, v datech pro `insert()`, `insertMany()` a `update()` i v názvech sloupců uvnitř `where()`, `order()`, `select()`, `group()` a dalších metod výběru. Původní názvy jako `created_at` fungují dál. Přeloženo není jen SQL, které sami napíšete do `$explorer->query()`, to vždy používá názvy z databáze.
+
+V typované vlastnosti hook pojmenovává sloupec tak, jak ho zná databáze:
+
+```php
+public DateTimeInterface $createdAt { get => $this->column('created_at'); }
+```
+
+Překlad potřebuje schéma v snake_case, aby se každý sloupec převedl na vlastnost a zpátky na tentýž sloupec. Explorer to kontroluje u všech tabulek pokaždé, když načítá strukturu databáze, a sloupec, který pravidlo porušuje, vyhodí výjimku s jeho názvem. Typicky jde o sloupec s velkým písmenem nebo s podtržítkem před číslicí, třeba `address_2`: číslice nemají velkou podobu, takže `address2` by se přeložilo zpátky na `address2`. Takové sloupce namapujte ručně pomocí `except`:
+
+```neon
+database:
+	mapping:
+		camelCase: true
+		except:
+			address2: address_2   # vlastnost: sloupec
+```
+
+.[note]
+Mapování Explorer kontroluje jen při sestavování cache struktury databáze. Po změně konfigurace mapování proto smažte cache, stejně jako po změně schématu.
+
+
+Vlastní mapování
+================
+
+Když pravidla výše vašemu projektu nesedí, napište si vlastní mapování. Je to třída implementující rozhraní [api:Nette\Database\EntityMapping]:
+
+```php
+interface EntityMapping
+{
+	function getClassName(string $table): ?string;
+	function getPropertyName(string $name): string;
+	function getColumnName(string $name): string;
+}
+```
+
+- `getClassName()` vrací třídu řádků pro tabulku, nebo `null`, pokud má zůstat `ActiveRow`.
+- `getPropertyName()` převádí název sloupce na název vlastnosti a `getColumnName()` naopak. Chcete-li názvy ponechat, vraťte argument beze změny.
+
+Své mapování předejte jako pátý argument, když `Explorer` vytváříte sami:
+
+```php
+$explorer = new Nette\Database\Explorer(
+	$connection,
+	$structure,
+	$conventions,
+	$cacheStorage,
+	new MyEntityMapping,
+);
+```
+
+{{maintitle: Mapování entit v Nette Database: třídy řádků a typované sloupce}}
+{{description: Namapujte tabulky na vlastní třídy řádků, dejte sloupcům nativní PHP typy přes property hooks a pište vlastnosti v camelCase nad schématem v snake_case.}}

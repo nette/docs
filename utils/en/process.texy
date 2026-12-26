@@ -28,7 +28,7 @@ $process = Process::runExecutable('git', ['log', '-1', '--format=%H']);
 echo $process->getStdOutput();
 ```
 
-The first argument is the program to run, the second is the list of its arguments: the same things you would type on the command line, just split into an array. The `getStdOutput()` method waits for the program to finish and returns everything it wrote to its standard output.
+The first argument is the program to run, the second is the list of its arguments: the same things you would type on the command line, just split into an array. The `getStdOutput()` method waits for the program to finish and returns everything it wrote to its standard output. Programs usually add a newline at the end, so if you want just the value, like this hash, pass it through `trim()`.
 
 That's the whole idea: you start a process, and then you ask it questions: is it still running, what did it print, how did it end. The rest of this page goes through those questions one by one.
 
@@ -46,14 +46,21 @@ Runs **one specific program** with a list of arguments. The arguments are handed
 
 ```php
 $file = $_GET['file']; // could be anything, even '; rm -rf /'
-$process = Process::runExecutable('wc', ['-l', $file]); // perfectly safe
+$process = Process::runExecutable('wc', ['-l', '--', $file]);
 ```
+
+The `--` argument is worth remembering. Most programs take everything after it as plain values, not as options. Without it, a `$file` starting with a hyphen, such as `--version`, couldn't do anything to the shell, but `wc` would take it as its own option.
 
 The program is looked up in the system `PATH` if you don't give a full path. For running a PHP script, the `PHP_BINARY` constant comes in handy:
 
 ```php
 $process = Process::runExecutable(PHP_BINARY, ['-v']);
 ```
+
+It holds the path to the PHP that is running right now. That's what you want in a script started from the command line, but in a web request it may be a different program, such as `php-fpm`. There, put the path to the command-line `php` into your configuration.
+
+.[note]
+On Windows, `npm`, `composer`, and similar tools are not programs but `.cmd` and `.bat` scripts, which are run by the shell. Start them with `Process::runCommand('npm install')`.
 
 
 static runCommand(string $command, ?array $env=null, array $options=[], mixed $stdin='', mixed $stdout=null, mixed $stderr=null, ?string $directory=null, ?float $timeout=60): Process .[method]
@@ -67,6 +74,8 @@ $process = Process::runCommand('git log --oneline | head -n 20');
 
 But because the shell parses the whole string, **never build a `runCommand()` string out of untrusted input**, which is a classic security hole. When in doubt, use `runExecutable()` instead.
 
+Also keep in mind that the process you've started is the shell, not the command itself. For commands connected by a pipe, you therefore get the exit code of the last one only, and a mistyped command name doesn't throw an exception, the shell just ends with a non-zero code.
+
 .[note]
 With this many parameters, pass them as named arguments, e.g. `Process::runExecutable('git', ['pull'], timeout: 30)`. The `$options` array is forwarded to `proc_open()` for advanced needs, such as `bypass_shell` on Windows.
 
@@ -77,14 +86,16 @@ The Process Runs in the Background
 Once started, the process runs **alongside** your PHP script: `runExecutable()` and `runCommand()` return immediately and don't wait for it to finish. You decide when (and whether) to wait:
 
 ```php
-$process = Process::runExecutable('npm', ['install']);
+$process = Process::runExecutable('git', ['fetch', '--all']);
 
-// ... do other work here while npm runs ...
+// ... do other work here while git runs ...
 
 $process->wait(); // now block until it's done
 ```
 
 In practice you rarely call `wait()` yourself, because `getStdOutput()`, `getExitCode()`, `isSuccess()`, and `ensureSuccess()` all wait for the process automatically before giving you an answer. Call `wait()` explicitly when you want to pass it a [callback |#Watching the Output Live].
+
+What the process prints in the meantime waits for you in a small system buffer (usually 64 KB on Linux, just 4 KB on Windows). Once the buffer is full, the process pauses until somebody reads it. All methods that wait for the process or read its output do that for you. But if you won't get to the process for a long time, let it write [to a file |#Redirecting the Output Elsewhere], so that it doesn't have to wait for you.
 
 
 isRunning(): bool .[method]
@@ -98,6 +109,8 @@ while ($process->isRunning()) {
 	usleep(100_000); // 100 ms
 }
 ```
+
+Each call also reads the output that has appeared in the meantime, so even a process that prints a lot won't get stuck in this loop. .{data-version:4.1.7}
 
 
 How Did It End?
@@ -114,6 +127,8 @@ Returns the exit code, waiting for the process to finish first if needed:
 ```php
 $code = Process::runExecutable('git', ['pull'])->getExitCode(); // e.g. 0
 ```
+
+A process killed by the [terminate() |#terminate] method, or by a signal on Linux and macOS, returns `-1`.
 
 
 isSuccess(): bool .[method]
@@ -139,6 +154,8 @@ Process::runExecutable('git', ['pull'])->ensureSuccess();
 // execution continues only if git succeeded
 ```
 
+The exception tells you only the exit code. When you also need to know the reason, combine `isSuccess()` with `getStdError()` as in the previous example.
+
 
 Reading the Output
 ==================
@@ -156,6 +173,8 @@ $process = Process::runExecutable('date');
 echo $process->getStdOutput();
 ```
 
+The output ends together with the process. If the process leaves another program running in the background, whatever that program prints later is not included.
+
 
 getStdError(): string .[method]
 -------------------------------
@@ -170,7 +189,7 @@ if (!$process->isSuccess()) {
 ```
 
 .[note]
-If you [redirect an output stream |#Redirecting the Output Elsewhere] (to a file, a resource, or `false`), there is nothing in memory to return and the matching getter throws `Nette\InvalidStateException`.
+If you [redirect an output stream |#Redirecting the Output Elsewhere] (to a file, a resource, or `false`) or [pipe it into another process |#Chaining Processes (Piping)], there is nothing in memory to return and the matching getter throws `Nette\InvalidStateException`.
 
 
 consumeStdOutput(): string .[method]
@@ -197,7 +216,7 @@ Watching the Output Live
 Instead of polling with `consumeStdOutput()`, you can hand `wait()` a callback. It will be invoked every time new output appears, which is great for live logging or forwarding the output somewhere:
 
 ```php
-$process = Process::runExecutable('npm', ['install']);
+$process = Process::runExecutable('git', ['clone', '--progress', 'https://github.com/nette/utils'], timeout: 300);
 
 $process->wait(function (string $stdOut, string $stdErr) {
 	echo $stdOut;            // forward standard output
@@ -220,16 +239,21 @@ $process = Process::runExecutable('wc', ['-c'], stdin: 'hello world');
 echo $process->getStdOutput(); // 11
 ```
 
-**A readable resource** (an open file, a stream) is copied to the input:
+**A readable resource** (an open file, a pipe) is read by the process itself, from the current position:
 
 ```php
 $file = fopen('data.csv', 'r');
 $process = Process::runExecutable('sort', stdin: $file);
 ```
 
+The process reads the file while it runs, so don't change the file until the process finishes. And always give it to one process only: two running at once would split its content between them. To send the same file again, wait for the first process to finish and call `rewind($file)`.
+
 **`null`** keeps the input open so you can write to it gradually (see below).
 
 The default is an empty string, which means the process gets an empty, immediately-closed input. That's the sensible default: it stops programs that read input from hanging forever waiting for something that never comes.
+
+.[note]
+A string over 4 KB, or a stream that isn't a real file or pipe (such as `php://memory` or a page being downloaded), reaches the process through a temporary file. The process then reads it at its own pace and nothing gets stuck. This requires a writable temporary directory. If such an input must not appear on the disk, for example because it contains personal data, send it using `writeStdInput()`.
 
 
 writeStdInput(string $string): void .[method]
@@ -246,7 +270,7 @@ echo $process->getStdOutput();
 ```
 
 .[note]
-A string or stream passed as `$stdin` is written all at once before the process really gets going. If that input is large *and* the program produces a lot of output without reading its input first, both sides can get stuck waiting for each other. In that (rare) case, use `stdin: null` and `writeStdInput()` to interleave writing with reading.
+Write a large input in pieces and read the output between them using `consumeStdOutput()`. Otherwise both sides can get stuck waiting for each other: the process for you to read its output, and you for the process to read its input. The [time limit |#Time Limit] won't help here, because it isn't checked while writing.
 
 
 Chaining Processes (Piping)
@@ -261,7 +285,12 @@ $consumer = Process::runExecutable('grep', ['error'], stdin: $producer);
 echo $consumer->getStdOutput();
 ```
 
-You can chain as many processes as you like (`a | b | c`).
+You can chain as many processes as you like (`a | b | c`). When the second process ends early, as `head` does, the first one ends too, just like in the shell. Each of them has its own exit code, so if you care how the first one ended, ask it as well.
+
+Keep every process in a variable until the last one finishes. If you created the first process directly in the `stdin:` parameter, its object would cease to exist right away, and the process would be [terminated |#terminate] with it.
+
+.[note]
+While you wait for the last process, nobody reads the error output of the previous ones. If they may print a lot of it, send it to a file or discard it with `stderr: false`, otherwise they can get stuck.
 
 .[note]
 Piping processes together is **not supported on Windows** (it throws `Nette\NotSupportedException`). On Windows, capture the first process's output with `getStdOutput()` and pass it to the next one as a string.
@@ -279,7 +308,9 @@ Process::runExecutable('mysqldump', ['mydb'], stdout: 'backup.sql')
 	->ensureSuccess();
 ```
 
-**A writable resource** sends the output to that stream. It must be backed by a real file (not `php://memory` and the like):
+An existing file is overwritten. A relative path is based on the current directory of your script, not on the `$directory` parameter, and the folder must already exist.
+
+**A writable resource** sends the output to that stream. It must be backed by a real file (not `php://memory` and the like). This is how you append to a file, or put both outputs into one, in the order in which they were printed:
 
 ```php
 $log = fopen('build.log', 'a');
@@ -292,7 +323,7 @@ Process::runExecutable('make', stdout: $log, stderr: $log);
 Process::runExecutable('noisy-tool', stderr: false);
 ```
 
-Redirecting also keeps memory usage down: capturing into memory is convenient, but a process that prints gigabytes would use gigabytes of RAM, so write such output to a file.
+Redirecting also keeps memory usage down: capturing into memory is convenient, but a process that prints gigabytes would use gigabytes of RAM, so write such output to a file. Reading it piece by piece using `consumeStdOutput()` doesn't help, because everything stays available for `getStdOutput()`.
 
 
 Environment Variables
@@ -308,6 +339,16 @@ $process = Process::runExecutable('printenv', ['MY_VAR'], env: ['MY_VAR' => '123
 $process = Process::runExecutable('some-tool', env: []);
 ```
 
+This is also the right way to pass passwords. Arguments can be seen by other users of the server in the list of processes, environment variables cannot:
+
+```php
+Process::runExecutable('pg_dump', ['mydb'], env: ['PGPASSWORD' => $password] + getenv(), stdout: 'backup.sql')
+	->ensureSuccess();
+```
+
+.[note]
+On Windows, many programs don't work without the `SystemRoot` variable, so don't leave it out when building the environment yourself.
+
 
 Working Directory
 =================
@@ -318,11 +359,13 @@ The `$directory` parameter sets the directory the process starts in (by default 
 $process = Process::runExecutable('git', ['status'], directory: '/path/to/repo');
 ```
 
+Use an absolute path, for example one starting with `__DIR__`. A relative one depends on the current directory, which tends to be different on the command line and on a web server.
+
 
 Time Limit
 ==========
 
-The `$timeout` parameter (in seconds, `60` by default) caps how long you'll wait for the process. If the limit is reached while you are waiting for it or reading its output, the process is killed and `Nette\Utils\ProcessTimeoutException` is thrown. Pass `null` to remove the limit:
+The `$timeout` parameter (in seconds, `60` by default) caps how long the process may run, counted from its start. If the limit is exceeded while you are waiting for the process or reading its output, the process is killed and `Nette\Utils\ProcessTimeoutException` is thrown. For anything that can take minutes, such as an installation or a backup, set a higher limit, or pass `null` to remove it:
 
 ```php
 $process = Process::runExecutable('slow-tool', timeout: 5.0);
@@ -333,7 +376,31 @@ try {
 }
 ```
 
-The limit is only checked while you're inside `wait()`, `getExitCode()`, the output getters, or `consume*()`. A process you start and then never wait on is not killed by it.
+The limit is only checked while you're inside `wait()`, `getExitCode()`, the output getters, or `consume*()`. The `isRunning()` and `writeStdInput()` methods don't check it, and a process you start and then never wait on is not killed by it.
+
+
+Running Several Processes at Once
+=================================
+
+Since you don't have to wait for a process, you can run several of them side by side. Start them all first, and only then ask how they ended. Together they take about as long as the slowest one:
+
+```php
+$processes = [];
+foreach (['project-a', 'project-b', 'project-c'] as $dir) {
+	$processes[$dir] = Process::runExecutable('git', ['fetch'], directory: __DIR__ . "/$dir");
+}
+
+foreach ($processes as $dir => $process) {
+	if (!$process->isSuccess()) {
+		echo "$dir failed: " . $process->getStdError();
+	}
+}
+```
+
+For demanding tasks, don't run more processes at once than the computer has processor cores, they would only slow each other down.
+
+.[note]
+While you wait for one process, nobody reads the output of the others, and their [time limits |#Time Limit] keep running. If they print a lot, let them write to files, otherwise they pause and may run out of time.
 
 
 Stopping a Process
@@ -351,7 +418,13 @@ $process = Process::runExecutable('server');
 $process->terminate();
 ```
 
-A process is also terminated automatically when its `Process` object is destroyed (for instance, goes out of scope) before it has finished. If that's not what you want, detach the process from the object:
+On Windows, the programs started by the process are killed too. On Linux and macOS it's only the process itself, which matters with `runCommand()`: the process is the shell there, so the command may keep running even after the shell is gone. The same applies when the time limit is exceeded. Use `runExecutable()`, or put `exec` before the command, which makes it replace the shell:
+
+```php
+$process = Process::runCommand('exec ffmpeg -i video.mp4 video.webm 2> ffmpeg.log');
+```
+
+A process is also terminated automatically when its `Process` object is destroyed before it has finished, for instance when the variable goes out of scope, or when you didn't store the object in any variable at all. If that's not what you want, detach the process from the object:
 
 
 detach(): void .[method]{data-version:4.1.5}
@@ -388,10 +461,10 @@ When Something Goes Wrong
 
 Errors are always reported by throwing an exception, never by a return value:
 
-| `Nette\Utils\ProcessFailedException` | the process could not be started, or `ensureSuccess()` was called and the exit code wasn't `0`
+| `Nette\Utils\ProcessFailedException` | the process could not be started, for example because the program or the `$directory` doesn't exist, or `ensureSuccess()` was called and the exit code wasn't `0`
 | `Nette\Utils\ProcessTimeoutException` | the `$timeout` limit was exceeded
 | `Nette\InvalidArgumentException` | an invalid value was passed as `$stdin`, `$stdout`, or `$stderr`
-| `Nette\IOException` | a file given as `$stdout` or `$stderr` could not be opened
+| `Nette\IOException` | a file given as `$stdout` or `$stderr` could not be opened, or a temporary file for the input could not be created
 | `Nette\InvalidStateException` | reading output that wasn't captured, writing to a STDIN that's already closed, or detaching a process whose output is captured in memory
 | `Nette\NotSupportedException` | process piping was attempted on Windows
 

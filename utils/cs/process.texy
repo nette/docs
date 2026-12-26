@@ -28,7 +28,7 @@ $process = Process::runExecutable('git', ['log', '-1', '--format=%H']);
 echo $process->getStdOutput();
 ```
 
-První argument je program, který se má spustit, druhý je seznam jeho argumentů: totéž, co byste napsali na příkazové řádce, jen rozdělené do pole. Metoda `getStdOutput()` počká, až program doběhne, a vrátí vše, co zapsal na svůj standardní výstup.
+První argument je program, který se má spustit, druhý je seznam jeho argumentů: totéž, co byste napsali na příkazové řádce, jen rozdělené do pole. Metoda `getStdOutput()` počká, až program doběhne, a vrátí vše, co zapsal na svůj standardní výstup. Programy na konec obvykle přidávají odřádkování, takže když chcete jen samotnou hodnotu, jako je tento hash, použijte ještě `trim()`.
 
 To je celá myšlenka: spustíte proces a pak se ho ptáte: běží ještě, co vypsal, jak skončil. Zbytek této stránky probírá tyto otázky jednu po druhé.
 
@@ -46,14 +46,21 @@ Spustí **jeden konkrétní program** se seznamem argumentů. Argumenty se progr
 
 ```php
 $file = $_GET['file']; // může být cokoli, třeba '; rm -rf /'
-$process = Process::runExecutable('wc', ['-l', $file]); // naprosto bezpečné
+$process = Process::runExecutable('wc', ['-l', '--', $file]);
 ```
+
+Argument `--` stojí za zapamatování. Většina programů bere všechno za ním jako obyčejné hodnoty, ne jako volby. Bez něj by `$file` začínající spojovníkem, třeba `--version`, shellu sice nijak neublížil, ale `wc` by ho pochopil jako svou vlastní volbu.
 
 Pokud neuvedete plnou cestu, program se hledá v systémové proměnné `PATH`. Pro spuštění PHP skriptu se hodí konstanta `PHP_BINARY`:
 
 ```php
 $process = Process::runExecutable(PHP_BINARY, ['-v']);
 ```
+
+Obsahuje cestu k PHP, které právě běží. Ve skriptu spuštěném z příkazové řádky je to přesně to, co chcete, ale při zpracování webového požadavku to může být jiný program, třeba `php-fpm`. Tam si cestu k `php` pro příkazovou řádku uložte do konfigurace.
+
+.[note]
+Na Windows nejsou `npm`, `composer` a podobné nástroje programy, ale skripty `.cmd` a `.bat`, které spouští shell. Použijte pro ně `Process::runCommand('npm install')`.
 
 
 static runCommand(string $command, ?array $env=null, array $options=[], mixed $stdin='', mixed $stdout=null, mixed $stderr=null, ?string $directory=null, ?float $timeout=60): Process .[method]
@@ -67,6 +74,8 @@ $process = Process::runCommand('git log --oneline | head -n 20');
 
 Protože ale shell celý řetězec parsuje, **nikdy nesestavujte řetězec pro `runCommand()` z nedůvěryhodného vstupu**, což je klasická bezpečnostní díra. Když si nejste jisti, použijte raději `runExecutable()`.
 
+Myslete také na to, že proces, který jste spustili, je shell, ne samotný příkaz. U příkazů spojených rourou proto dostanete jen návratový kód toho posledního a překlep v názvu příkazu nevyhodí výjimku, shell jen skončí s nenulovým kódem.
+
 .[note]
 Při tolika parametrech je předávejte jako pojmenované argumenty, např. `Process::runExecutable('git', ['pull'], timeout: 30)`. Pole `$options` se předává přímo do `proc_open()` pro pokročilé potřeby, jako třeba `bypass_shell` na Windows.
 
@@ -77,14 +86,16 @@ Proces běží na pozadí
 Po spuštění proces běží **souběžně** s vaším PHP skriptem: `runExecutable()` i `runCommand()` se vrátí okamžitě a nečekají, až proces doběhne. Vy rozhodujete, kdy (a zda) na něj počkáte:
 
 ```php
-$process = Process::runExecutable('npm', ['install']);
+$process = Process::runExecutable('git', ['fetch', '--all']);
 
-// ... tady mezitím dělej jinou práci, zatímco běží npm ...
+// ... tady mezitím dělej jinou práci, zatímco běží git ...
 
 $process->wait(); // teď počkej, až doběhne
 ```
 
 V praxi voláte `wait()` přímo jen zřídka, protože `getStdOutput()`, `getExitCode()`, `isSuccess()` i `ensureSuccess()` na proces počkají automaticky, než vám dají odpověď. `wait()` zavolejte explicitně tehdy, když mu chcete předat [callback |#Sledování výstupu naživo].
+
+Co proces mezitím vypíše, čeká na vás v malé systémové vyrovnávací paměti (na Linuxu mívá 64 kB, na Windows jen 4 kB). Jakmile se zaplní, proces se zastaví, dokud z ní někdo nezačne číst. Všechny metody, které na proces čekají nebo čtou jeho výstup, to udělají za vás. Pokud se ale k procesu dlouho nedostanete, nechte ho zapisovat [do souboru |#Přesměrování výstupu jinam], ať na vás nemusí čekat.
 
 
 isRunning(): bool .[method]
@@ -98,6 +109,8 @@ while ($process->isRunning()) {
 	usleep(100_000); // 100 ms
 }
 ```
+
+Každé volání zároveň přečte výstup, který mezitím přibyl, takže se v téhle smyčce nezasekne ani proces, který toho vypisuje hodně. .{data-version:4.1.7}
 
 
 Jak skončil?
@@ -114,6 +127,8 @@ Vrátí návratový kód; pokud je potřeba, nejprve počká, až proces doběhn
 ```php
 $code = Process::runExecutable('git', ['pull'])->getExitCode(); // např. 0
 ```
+
+Proces zabitý metodou [terminate() |#terminate], na Linuxu a macOS i signálem, vrátí `-1`.
 
 
 isSuccess(): bool .[method]
@@ -139,6 +154,8 @@ Process::runExecutable('git', ['pull'])->ensureSuccess();
 // dál se pokračuje, jen když git uspěl
 ```
 
+Z výjimky se dozvíte jen návratový kód. Když potřebujete znát i důvod, zkombinujte `isSuccess()` a `getStdError()` jako v předchozím příkladu.
+
 
 Čtení výstupu
 =============
@@ -156,6 +173,8 @@ $process = Process::runExecutable('date');
 echo $process->getStdOutput();
 ```
 
+Výstup končí spolu s procesem. Pokud po sobě proces nechá na pozadí běžet další program, to, co ten vypíše později, už ve výstupu nebude.
+
 
 getStdError(): string .[method]
 -------------------------------
@@ -170,7 +189,7 @@ if (!$process->isSuccess()) {
 ```
 
 .[note]
-Pokud výstupní proud [přesměrujete jinam |#Přesměrování výstupu jinam] (do souboru, do resource nebo na `false`), není v paměti co vracet a příslušný getter vyhodí `Nette\InvalidStateException`.
+Pokud výstupní proud [přesměrujete jinam |#Přesměrování výstupu jinam] (do souboru, do resource nebo na `false`) nebo ho [napojíte na další proces |#Řetězení procesů (piping)], není v paměti co vracet a příslušný getter vyhodí `Nette\InvalidStateException`.
 
 
 consumeStdOutput(): string .[method]
@@ -197,7 +216,7 @@ Sledování výstupu naživo
 Místo opakovaného dotazování přes `consumeStdOutput()` můžete metodě `wait()` předat callback. Ten se zavolá pokaždé, když se objeví nový výstup, což se hodí pro průběžné logování nebo přeposílání výstupu jinam:
 
 ```php
-$process = Process::runExecutable('npm', ['install']);
+$process = Process::runExecutable('git', ['clone', '--progress', 'https://github.com/nette/utils'], timeout: 300);
 
 $process->wait(function (string $stdOut, string $stdErr) {
 	echo $stdOut;            // přepošli standardní výstup
@@ -220,16 +239,21 @@ $process = Process::runExecutable('wc', ['-c'], stdin: 'hello world');
 echo $process->getStdOutput(); // 11
 ```
 
-**Čitelný resource** (otevřený soubor, stream) se do vstupu zkopíruje:
+**Čitelný resource** (otevřený soubor, roura) si proces čte sám, od aktuální pozice:
 
 ```php
 $file = fopen('data.csv', 'r');
 $process = Process::runExecutable('sort', stdin: $file);
 ```
 
+Proces čte soubor až za běhu, takže soubor neměňte, dokud proces neskončí. A předávejte ho vždy jen jednomu procesu: dva spuštěné současně by si jeho obsah rozebraly mezi sebe. Chcete-li tentýž soubor poslat znovu, počkejte, až první proces skončí, a zavolejte `rewind($file)`.
+
 **`null`** ponechá vstup otevřený, takže do něj můžete zapisovat postupně (viz níže).
 
 Výchozí hodnotou je prázdný řetězec, což znamená, že proces dostane prázdný, okamžitě uzavřený vstup. To je rozumné výchozí chování: zabrání tomu, aby programy, které čtou vstup, navždy visely a čekaly na něco, co nikdy nepřijde.
+
+.[note]
+Řetězec delší než 4 kB nebo stream, který není skutečný soubor ani roura (třeba `php://memory` nebo právě stahovaná stránka), dostane proces přes dočasný soubor. Čte ho pak vlastním tempem a nic se nezasekne. Je k tomu potřeba zapisovatelný dočasný adresář. Pokud se takový vstup nesmí objevit na disku, třeba proto, že obsahuje osobní údaje, pošlete ho pomocí `writeStdInput()`.
 
 
 writeStdInput(string $string): void .[method]
@@ -246,7 +270,7 @@ echo $process->getStdOutput();
 ```
 
 .[note]
-Řetězec nebo stream předaný jako `$stdin` se zapíše celý najednou, ještě než se proces pořádně rozběhne. Pokud je tento vstup velký *a zároveň* program produkuje hodně výstupu, aniž by si nejdřív přečetl vstup, mohou obě strany uváznout v čekání na sebe navzájem. V tom (vzácném) případě použijte `stdin: null` a `writeStdInput()`, abyste prokládali zápis čtením.
+Velký vstup zapisujte po částech a mezi nimi čtěte výstup pomocí `consumeStdOutput()`. Jinak mohou obě strany uváznout v čekání na sebe navzájem: proces na to, až přečtete jeho výstup, a vy na to, až proces přečte svůj vstup. [Časový limit |#Časový limit] tady nepomůže, protože se během zápisu nekontroluje.
 
 
 Řetězení procesů (piping)
@@ -261,7 +285,12 @@ $consumer = Process::runExecutable('grep', ['error'], stdin: $producer);
 echo $consumer->getStdOutput();
 ```
 
-Zřetězit můžete libovolný počet procesů (`a | b | c`).
+Zřetězit můžete libovolný počet procesů (`a | b | c`). Když druhý proces skončí předčasně, jako to dělá `head`, skončí i ten první, stejně jako v shellu. Každý má svůj vlastní návratový kód, takže pokud vás zajímá, jak dopadl první proces, zeptejte se i jeho.
+
+Každý proces mějte uložený v proměnné, dokud neskončí ten poslední. Kdybyste první proces vytvořili rovnou v parametru `stdin:`, jeho objekt by hned zanikl a proces by se s ním [ukončil |#terminate].
+
+.[note]
+Zatímco čekáte na poslední proces, chybový výstup těch předchozích nikdo nečte. Pokud ho může být hodně, pošlete ho do souboru nebo ho zahoďte pomocí `stderr: false`, jinak se mohou zaseknout.
 
 .[note]
 Řetězení procesů **není podporováno na Windows** (vyhodí `Nette\NotSupportedException`). Na Windows zachyťte výstup prvního procesu pomocí `getStdOutput()` a předejte ho dalšímu jako řetězec.
@@ -279,7 +308,9 @@ Process::runExecutable('mysqldump', ['mydb'], stdout: 'backup.sql')
 	->ensureSuccess();
 ```
 
-**Zapisovatelný resource** pošle výstup do tohoto streamu. Musí být podložený skutečným souborem (ne `php://memory` apod.):
+Existující soubor se přepíše. Relativní cesta vychází z aktuálního adresáře vašeho skriptu, ne z parametru `$directory`, a složka už musí existovat.
+
+**Zapisovatelný resource** pošle výstup do tohoto streamu. Musí být podložený skutečným souborem (ne `php://memory` apod.). Takhle můžete do souboru připisovat nebo do něj poslat oba výstupy v pořadí, v jakém je proces vypsal:
 
 ```php
 $log = fopen('build.log', 'a');
@@ -292,7 +323,7 @@ Process::runExecutable('make', stdout: $log, stderr: $log);
 Process::runExecutable('noisy-tool', stderr: false);
 ```
 
-Přesměrování zároveň drží spotřebu paměti nízko: zachytávání do paměti je pohodlné, ale proces, který vypíše gigabajty, by spotřeboval gigabajty RAM, takže takový výstup zapisujte do souboru.
+Přesměrování zároveň drží spotřebu paměti nízko: zachytávání do paměti je pohodlné, ale proces, který vypíše gigabajty, by spotřeboval gigabajty RAM, takže takový výstup zapisujte do souboru. Čtení po částech pomocí `consumeStdOutput()` paměť neušetří, protože všechno zůstává k dispozici pro `getStdOutput()`.
 
 
 Proměnné prostředí
@@ -308,6 +339,16 @@ $process = Process::runExecutable('printenv', ['MY_VAR'], env: ['MY_VAR' => '123
 $process = Process::runExecutable('some-tool', env: []);
 ```
 
+Takhle předávejte i hesla. Argumenty mohou ostatní uživatelé serveru vidět v seznamu procesů, proměnné prostředí ne:
+
+```php
+Process::runExecutable('pg_dump', ['mydb'], env: ['PGPASSWORD' => $password] + getenv(), stdout: 'backup.sql')
+	->ensureSuccess();
+```
+
+.[note]
+Na Windows řada programů nefunguje bez proměnné `SystemRoot`, takže ji při sestavování vlastního prostředí nevynechávejte.
+
 
 Pracovní adresář
 ================
@@ -318,11 +359,13 @@ Parametr `$directory` nastavuje adresář, ve kterém proces startuje (výchozí
 $process = Process::runExecutable('git', ['status'], directory: '/path/to/repo');
 ```
 
+Použijte absolutní cestu, třeba začínající `__DIR__`. Relativní cesta závisí na aktuálním adresáři, a ten bývá na příkazové řádce jiný než na webovém serveru.
+
 
 Časový limit
 ============
 
-Parametr `$timeout` (v sekundách, výchozí `60`) omezuje, jak dlouho budete na proces čekat. Pokud se limit překročí během toho, co na proces čekáte nebo čtete jeho výstup, proces se zabije a vyhodí se `Nette\Utils\ProcessTimeoutException`. Předáním `null` limit zrušíte:
+Parametr `$timeout` (v sekundách, výchozí `60`) omezuje, jak dlouho smí proces běžet, počítáno od jeho spuštění. Pokud se limit překročí během toho, co na proces čekáte nebo čtete jeho výstup, proces se zabije a vyhodí se `Nette\Utils\ProcessTimeoutException`. Pro cokoli, co může trvat minuty, třeba instalaci nebo zálohu, nastavte limit vyšší, nebo ho předáním `null` zrušte:
 
 ```php
 $process = Process::runExecutable('slow-tool', timeout: 5.0);
@@ -333,7 +376,31 @@ try {
 }
 ```
 
-Limit se kontroluje jen tehdy, když jste uvnitř `wait()`, `getExitCode()`, getterů výstupu nebo `consume*()`. Proces, který spustíte a pak na něj nikdy nečekáte, jím zabit není.
+Limit se kontroluje jen tehdy, když jste uvnitř `wait()`, `getExitCode()`, getterů výstupu nebo `consume*()`. Metody `isRunning()` a `writeStdInput()` ho nekontrolují a proces, který spustíte a pak na něj nikdy nečekáte, jím zabit není.
+
+
+Více procesů najednou
+=====================
+
+Protože na proces nemusíte čekat, můžete jich nechat běžet několik vedle sebe. Nejdřív je všechny spusťte a teprve potom se ptejte, jak dopadly. Dohromady budou trvat zhruba tak dlouho jako ten nejpomalejší:
+
+```php
+$processes = [];
+foreach (['project-a', 'project-b', 'project-c'] as $dir) {
+	$processes[$dir] = Process::runExecutable('git', ['fetch'], directory: __DIR__ . "/$dir");
+}
+
+foreach ($processes as $dir => $process) {
+	if (!$process->isSuccess()) {
+		echo "$dir selhal: " . $process->getStdError();
+	}
+}
+```
+
+U náročných úloh nespouštějte najednou víc procesů, než kolik má počítač jader procesoru, jen by se navzájem zpomalovaly.
+
+.[note]
+Zatímco čekáte na jeden proces, výstup ostatních nikdo nečte a jejich [časové limity |#Časový limit] běží dál. Pokud toho vypisují hodně, nechte je zapisovat do souborů, jinak se zastaví a může jim vypršet čas.
 
 
 Ukončení procesu
@@ -351,7 +418,13 @@ $process = Process::runExecutable('server');
 $process->terminate();
 ```
 
-Proces se také ukončí automaticky, když je jeho objekt `Process` zničen (například když skončí platnost proměnné, která ho drží) a ještě nedoběhl. Pokud to nechcete, odpojte proces od objektu:
+Na Windows se zabijí i programy, které proces spustil. Na Linuxu a macOS se zabije jen proces samotný, na což pozor u `runCommand()`: procesem je tam shell, takže příkaz může běžet dál, i když už shell neexistuje. Totéž platí při překročení časového limitu. Použijte `runExecutable()`, nebo před příkaz napište `exec`, díky kterému příkaz shell nahradí:
+
+```php
+$process = Process::runCommand('exec ffmpeg -i video.mp4 video.webm 2> ffmpeg.log');
+```
+
+Proces se také ukončí automaticky, když jeho objekt `Process` zanikne dřív, než proces doběhne, například když skončí platnost proměnné, která ho drží, nebo když jste objekt do žádné proměnné neuložili. Pokud to nechcete, odpojte proces od objektu:
 
 
 detach(): void .[method]{data-version:4.1.5}
@@ -388,10 +461,10 @@ Když se něco pokazí
 
 Chyby se vždy hlásí vyhozením výjimky, nikdy návratovou hodnotou:
 
-| `Nette\Utils\ProcessFailedException` | proces se nepodařilo spustit, nebo byla zavolána `ensureSuccess()` a návratový kód nebyl `0`
+| `Nette\Utils\ProcessFailedException` | proces se nepodařilo spustit, třeba proto, že program nebo adresář `$directory` neexistuje, nebo byla zavolána `ensureSuccess()` a návratový kód nebyl `0`
 | `Nette\Utils\ProcessTimeoutException` | byl překročen limit daný parametrem `$timeout`
 | `Nette\InvalidArgumentException` | jako `$stdin`, `$stdout` nebo `$stderr` byla předána neplatná hodnota
-| `Nette\IOException` | soubor zadaný jako `$stdout` nebo `$stderr` se nepodařilo otevřít
+| `Nette\IOException` | soubor zadaný jako `$stdout` nebo `$stderr` se nepodařilo otevřít, nebo nešlo vytvořit dočasný soubor pro vstup
 | `Nette\InvalidStateException` | čtení výstupu, který nebyl zachytáván, zápis do STDIN, který je už zavřený, nebo odpojení procesu, jehož výstup se zachytává do paměti
 | `Nette\NotSupportedException` | pokus o řetězení procesů na Windows
 

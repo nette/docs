@@ -37,7 +37,7 @@ Documentation is organized by package, language and article:
 
 The `version` field in `meta.json` says which version of the package the pages describe. It is the baseline for `.{data-version}` markers, see [below](#texy-documentation-modifiers).
 
-### Package Inventory (30 packages)
+### Package Inventory
 
 **Nette Framework** (https://doc.nette.org):
 - `application/` - MVC framework, presenters, routing, components
@@ -217,6 +217,8 @@ All headings automatically generate URL anchors based on their text. This allows
 See [installation guide |getting-started#installing-claude-code] for details.
 ```
 
+**The text of a link must not contain a square bracket.** ``[#[Hook] attribute |extensions#Hooks]`` renders as literal text and no check notices it, so the code of an attribute stays outside the link: ``the `#[Hook]` attribute, see [Hooks |extensions#Hooks]``.
+
 **Custom anchors** - use `.{#anchor-name}` modifier when you need a specific anchor:
 ```texy
 Installing Claude Code .{#Installing}
@@ -248,6 +250,11 @@ Custom anchors are useful when:
 - You want a stable anchor that won't change if you rename the heading
 - You need to match an existing link from another page
 
+**Page names and links to the root:**
+- A page must not be named with two letters (`ci`, `db`): a two-letter link target is read as a language code
+- A page name is written in lowercase: the web lowercases the target of a link, so a link to a page with a capital letter in its name leads nowhere
+- A link from a nested page (`latte/en/cookbook/`) to a page at the root of the package is written `/syntax`, not `../syntax`, which is not resolved
+
 ## Documentation Guidelines
 
 Follow Nette's documentation standards:
@@ -257,7 +264,7 @@ Follow Nette's documentation standards:
 - Minimal use of highlighting and special formatting
 - Adhere to Nette's coding standard in code examples
 
-English is the primary language. Use DeepL Translator for translations, which will be reviewed by contributors.
+English and Czech are written side by side, each natural in its own language, not translated from one another. If you do not write one of them, a machine translation (DeepL) will do; say so, and it will be reviewed.
 
 ## Czech Terminology Conventions
 
@@ -299,6 +306,7 @@ The good example explains what the tool does and why it matters. The bad example
 - Use concrete examples instead of abstract descriptions
 - Anticipate questions and answer them proactively
 - Avoid jargon; when technical terms are necessary, explain them
+- Keep the voice out of reference parts (option lists, generated catalogs, tables of facts)
 
 ### Structure Guidelines
 

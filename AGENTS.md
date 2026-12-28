@@ -341,3 +341,27 @@ you improved.
    composer create-project nette/code-checker code-checker
    code-checker/code-checker
    ```
+
+## Commit Messages
+
+**When a new version of a package is released, its documentation is a single commit whose subject is just the package and the version:**
+
+```
+nette/database 3.3.0
+nette/bootstrap 3.3.2
+latte 3.5.1
+tracy 2.13.1
+```
+
+- The package is written by its Composer name, so `nette/forms`, not `forms`. Only Latte and Tracy are shortened to `latte` and `tracy`.
+- The version is the full number, without `v` and without a colon before it: not `latte: v3.5.1`.
+- Anything worth adding, such as a list of what is newly documented, goes into the body after a blank line.
+
+A larger release may exceptionally be split into several commits. Each of them then starts with the package and the version as a prefix:
+
+```
+nette/forms 4.0.0: added page about repeaters
+nette/forms 4.0.0: error messages have identifiers
+```
+
+A change that does not come with a new version, such as a corrected example, has only the area as its prefix: `php-generator: fixed examples`.

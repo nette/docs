@@ -6,6 +6,7 @@ Tvorba rozšíření pro Tracy
 Tracy poskytuje skvělý nástroj pro ladění vaší aplikace. Občas byste ale po ruce měli rádi i některé další informace. Ukážeme si, jak napsat vlastní rozšíření pro Tracy Bar, aby byl vývoj ještě příjemnější.
 
 - Vytvoření vlastního panelu pro Tracy Bar
+- Jak napsat jeho šablonu v Latte a přidat vlastní CSS a JavaScript
 - Vytvoření vlastního rozšíření pro Bluescreen
 
 </div>
@@ -17,19 +18,38 @@ Repozitář hotových rozšíření pro Tracy najdete na "Componette":https://co
 Rozšíření pro Tracy Bar
 =======================
 
-Vytvořit nové rozšíření pro Tracy Bar není nic složitého. Vytvoříte objekt implementující rozhraní `Tracy\IBarPanel`, které má dvě metody `getTab()` a `getPanel()`. Metody musí vrátit HTML kód tabu (malý popisek zobrazený přímo na Baru) a panelu. Pokud `getPanel()` nic nevrátí, zobrazí se jen samotný popisek. Pokud `getTab()` nic nevrátí, nezobrazí se vůbec nic a ani `getPanel()` se už nevolá.
+Vytvořit nové rozšíření pro Tracy Bar není nic složitého. Vytvoříte objekt implementující rozhraní `Tracy\IBarPanel`, které má dvě metody `getTab()` a `getPanel()`. Metody musí vrátit HTML kód tabu (malý popisek zobrazený přímo na Baru) a panelu (okénko, které se otevře po kliknutí na tab). Pokud `getPanel()` nic nevrátí, zobrazí se jen samotný popisek. Pokud `getTab()` nic nevrátí, nezobrazí se vůbec nic a ani `getPanel()` se už nevolá.
+
+Pojďme si napsat panel, který ukáže, jak aplikace volala vzdálené API a kolik času jí to zabralo. Během zpracování požadavku třída volání jen sbírá. O HTML si Tracy řekne až úplně na konci:
 
 ```php
-class ExamplePanel implements Tracy\IBarPanel
+namespace Acme;
+
+use Tracy;
+
+class ApiPanel implements Tracy\IBarPanel
 {
-	public function getTab()
+	private array $calls = [];
+
+	public function addCall(string $method, string $url, int $status, float $time, mixed $response = null): void
 	{
-		return /* ... */;
+		$this->calls[] = (object) [
+			'method' => $method,
+			'url' => $url,
+			'status' => $status,
+			'time' => $time, // v milisekundách
+			'response' => $response,
+		];
 	}
 
-	public function getPanel()
+	public function getTab(): ?string
 	{
-		return /* ... */;
+		// vrátí HTML kód tabu
+	}
+
+	public function getPanel(): ?string
+	{
+		// vrátí HTML kód panelu
 	}
 }
 ```
@@ -38,19 +58,27 @@ class ExamplePanel implements Tracy\IBarPanel
 Registrace
 ----------
 
-Registrace se provádí pomocí `Tracy\Debugger::getBar()->addPanel()`:
+Registrace se provádí pomocí `Tracy\Debugger::getBar()->addPanel()`. Kód, který s API komunikuje, pak panelu každé volání ohlásí:
 
 ```php
-Tracy\Debugger::getBar()->addPanel(new ExamplePanel);
+$panel = new Acme\ApiPanel;
+Tracy\Debugger::getBar()->addPanel($panel);
+
+$panel->addCall('GET', 'https://api.example.com/users/1', 200, 38.2);
 ```
 
-Nebo můžete panel registrovat přímo v konfiguraci aplikace:
+V Nette aplikaci udělejte z panelu službu a zaregistrujte ho v konfiguraci. Ostatní služby si o něj pak mohou říct v konstruktoru:
 
 ```neon
+services:
+	apiPanel: Acme\ApiPanel
+
 tracy:
 	bar:
-		- ExamplePanel
+		- @apiPanel
 ```
+
+Pokud panelu nikdo žádná data předávat nepotřebuje, stačí uvést název třídy, třeba `- Acme\ExamplePanel`.
 
 
 HTML kód tabu
@@ -65,7 +93,25 @@ Měl by vypadat přibližně takto:
 </span>
 ```
 
-Obrázek by měl být ve formátu SVG. Pokud není vysvětlující popisek potřeba, lze `<span>` vynechat.
+Obrázek by měl být ve formátu SVG. Pokud není vysvětlující popisek potřeba, lze vnější `<span>` vynechat.
+
+Celý tab Tracy obalí odkazem, který otevírá panel, takže do něj žádné další odkazy nedávejte. A když není co ukázat, vraťte `null`, ať panel na Baru nezabírá místo. Třeba panel Nette Mail se objeví jen tehdy, když aplikace odeslala nějaký e-mail.
+
+Náš panel ukáže na tabu počet volání:
+
+```php
+public function getTab(): ?string
+{
+	if (!$this->calls) {
+		return null;
+	}
+
+	return '<span title="Volání API">
+		<svg viewBox="0 0 24 24"><path fill="#4a90d9" d="M4 4h16v12H8l-4 4z"/></svg>
+		<span class="tracy-label">' . count($this->calls) . '</span>
+	</span>';
+}
+```
 
 
 HTML kód panelu
@@ -76,43 +122,297 @@ Měl by vypadat přibližně takto:
 ```latte
 <h1>Titulek</h1>
 
-<div class="tracy-inner">
+<div class="tracy-inner acme-ApiPanel">
 <div class="tracy-inner-container">
 	... obsah ...
 </div>
 </div>
 ```
 
-Titulek by měl být buď stejný jako titulek tabu, nebo může obsahovat údaje navíc.
-
-Je třeba počítat s tím, že jedno rozšíření se může zaregistrovat i vícekrát, kupříkladu s jiným nastavením, takže pro stylování nelze používat CSS id, ale jen class, a to ve tvaru `tracy-addons-<NazevTridy>[-<volitelné>]`. Třídu pak zapište do divu společně s třídou `tracy-inner`. Při zápisu CSS je užitečné psát `#tracy-debug .trida`, protože pravidlo pak má vyšší prioritu než reset.
+Titulek by měl být buď stejný jako titulek tabu, nebo může obsahovat údaje navíc. Dvojice prvků `<div>` se stará o to, aby šel dlouhý obsah posouvat. Třída `acme-ApiPanel` je naše vlastní a bude se nám hodit pro [styly |#Vlastní CSS] a [skripty |#Vlastní JavaScript].
 
 
-Výchozí styly
--------------
+Tabulky, rozbalování a dumpy
+----------------------------
 
-V panelu jsou předstylované `<a>`, `<table>`, `<pre>`, `<code>`. Pokud chcete vytvořit odkaz, který skrývá a zobrazuje jiný prvek, propojte je atributy `href` a `id` a třídou `tracy-toggle`:
+Spoustu věcí dostanete zadarmo. V panelu jsou předstylované `<a>`, `<table>`, `<pre>` a `<code>` a tabulku s třídou `tracy-sortable` lze řadit kliknutím na záhlaví. Pokud se text buňky k řazení nehodí, uveďte hodnotu v atributu `data-order`:
 
 ```latte
-<a href="#tracy-addons-NazevTridy-{$counter}" class="tracy-toggle">Detaily</a>
-
-<div id="tracy-addons-NazevTridy-{$counter}">...</div>
+<table class="tracy-sortable">
+	<tr><th>URL</th><th>Čas</th></tr>
+	<tr><td>/users/1</td><td data-order="1250">1,25 s</td></tr>
+</table>
 ```
 
-Pokud má být výchozí stav sbalený, doplňte oběma elementům třídu `tracy-collapsed`.
+Chcete podrobnosti schovat za odkaz? Dejte mu třídu `tracy-toggle` a v atributu `data-tracy-ref` uveďte, který prvek má zobrazovat a skrývat. Pokud má být na začátku sbalený, doplňte oběma prvkům třídu `tracy-collapsed`:
 
-Counter použijte statický, aby se nevytvářely duplicitní ID na jedné stránce.
+```latte
+<td>
+	<a href="#" class="tracy-toggle tracy-collapsed" data-tracy-ref="^td .acme-ApiPanel-response">odpověď</a>
+	<div class="acme-ApiPanel-response tracy-collapsed">...</div>
+</td>
+```
+
+Zápis `^td .acme-ApiPanel-response` znamená: najdi nejbližší nadřazený `<td>` a v něm prvek s touto třídou. Bez atributu `data-tracy-ref` ovládá odkaz prvek, který je hned za ním.
+
+.[note]
+Odkaz může mířit i na `id`, tedy například `href="#details"`. Stejný panel ale může být na stránce [vícekrát |#Na co si dát pozor] a před verzí 2.12.4 by odkaz rozbalil podrobnosti v jiném z nich. Proto je `data-tracy-ref` lepší volba.
+
+Proměnné můžete vypsat stejně, jako to dělá `dump()`, a to pomocí `Tracy\Dumper::toHtml($value, [Tracy\Dumper::LIVE => true])`. Volba `LIVE` je určená právě pro panely: vnořené struktury prohlížeč vykreslí, až když je rozbalíte. Další volby, včetně těch, které omezují hloubku a počet položek, popisuje stránka [Dumper |dumper].
 
 
-Vlastní assety
+Šablona panelu
 --------------
 
-Pokud váš panel potřebuje vlastní styl nebo skript, můžete nechat Tracy načíst další soubory společně s jejími vlastními assety:
+HTML slepované v PHP z řetězců začne být brzy nečitelné, proto ho dejte do samostatného souboru vedle třídy. Stačí obyčejné PHP, například `templates/panel.phtml`:
+
+```php
+<?php use Tracy\Helpers; ?>
+<h1>Volání API: <?= count($calls) ?></h1>
+
+<div class="tracy-inner acme-ApiPanel">
+<div class="tracy-inner-container">
+	<table class="tracy-sortable">
+		<tr><th>URL</th><th>Stav</th></tr>
+		<?php foreach ($calls as $call): ?>
+		<tr>
+			<td><?= Helpers::escapeHtml($call->method . ' ' . $call->url) ?></td>
+			<td><?= Helpers::escapeHtml($call->status) ?></td>
+		</tr>
+		<?php endforeach ?>
+	</table>
+</div>
+</div>
+```
+
+Metoda `Tracy\Helpers::capture()` šablonu spustí a její výstup vrátí jako řetězec. Vlastní šablonu může mít i tab, pro panel to vypadá takto:
+
+```php
+public function getPanel(): ?string
+{
+	return Tracy\Helpers::capture(function () {
+		$calls = $this->calls;
+		require __DIR__ . '/templates/panel.phtml';
+	});
+}
+```
+
+Všechno, co vypisujete, musí projít přes `Helpers::escapeHtml()`, která nahradí znaky, jež mají v HTML zvláštní význam. Říká se tomu escapování. Stačí na něj jednou zapomenout a znak `<` v URL panel rozbije. V horším případě se v něm spustí cizí JavaScript.
+
+
+Šablony v Latte
+---------------
+
+Escapování je přesně ta práce, kterou můžete nechat na [Latte |latte:]. Postará se o ni samo a šablona se navíc lépe čte. Takhle vypadá `templates/panel.latte`, tentokrát i s časem a podrobnostmi odpovědi:
+
+```latte
+{varType stdClass[] $calls}
+
+<h1>Volání API: {count($calls)}</h1>
+
+<div class="tracy-inner acme-ApiPanel">
+<div class="tracy-inner-container">
+	<table class="tracy-sortable">
+		<tr>
+			<th>URL</th>
+			<th>Stav</th>
+			<th>Čas</th>
+		</tr>
+		<tr n:foreach="$calls as $call" class={$call->status >= 400 ? acme-ApiPanel-error}>
+			<td>
+				{$call->method} {$call->url}
+				{if $call->response !== null}
+					<a href="#" class="tracy-toggle tracy-collapsed" data-tracy-ref="^td .acme-ApiPanel-response">odpověď</a>
+					<div class="acme-ApiPanel-response tracy-collapsed">
+						{Tracy\Dumper::toHtml($call->response, [Tracy\Dumper::LIVE => true])|noescape}
+					</div>
+				{/if}
+			</td>
+			<td>{$call->status}</td>
+			<td data-order="{$call->time}">{sprintf('%0.1f', $call->time)} ms</td>
+		</tr>
+	</table>
+</div>
+</div>
+```
+
+Značka `{varType}` nic nevypisuje, jen říká editoru, jakého typu je proměnná. Řádky s neúspěšnými voláními dostanou třídu `acme-ApiPanel-error`, která se nám bude hodit pro [zvýraznění |#Vlastní CSS]. A protože `Tracy\Dumper::toHtml()` vrací hotové HTML, vypneme u něj escapování filtrem `|noescape`.
+
+Pokud je panel jen pro vaši aplikaci a ta má Latte nainstalované, vykreslete šablonu rovnou v něm:
+
+```php
+public function getPanel(): ?string
+{
+	$latte = new \Latte\Engine;
+	$latte->setCacheDirectory('/path/to/cache');
+	return $latte->renderToString(__DIR__ . '/templates/panel.latte', ['calls' => $this->calls]);
+}
+```
+
+
+Kompilace šablon
+----------------
+
+Chystáte se panel zveřejnit jako balíček? Pak to udělejte jako Nette. Jeho panely jsou také napsané v Latte, ale v balíčcích jsou šablony už zkompilované do čistého PHP. Takový panel Latte nepotřebuje, takže funguje v každé aplikaci, ať už Latte používá, nebo ne, a bez ohledu na jeho verzi.
+
+Kompilátor najdete v repozitáři Tracy. Součástí balíčku pro Composer není, takže si repozitář naklonujte:
+
+```shell
+git clone https://github.com/nette/tracy
+cd tracy/tools/latte-convert
+composer install
+php compile.php /path/to/extension/src/templates
+```
+
+Z každého souboru `.latte` vytvoří soubor `.phtml` ve vedlejším adresáři `dist/`:
+
+/--pre
+<b>src/</b>
+├── <b>ApiPanel.php</b>
+├── <b>templates/</b>          ← tohle upravujete
+│   ├── <b>panel.latte</b>
+│   └── <b>tab.latte</b>
+└── <b>dist/</b>               ← tohle panel načítá
+    ├── <b>panel.phtml</b>
+    └── <b>tab.phtml</b>
+\--
+
+Zkompilovanou šablonu načtete stejně jako ručně psanou, tedy pomocí `require __DIR__ . '/dist/panel.phtml'` uvnitř `Tracy\Helpers::capture()`. Adresář `dist/` commitněte do repozitáře a po každé změně šablony spusťte kompilátor znovu.
+
+Výsledek se musí obejít bez Latte, proto v těchto šablonách nejde použít všechno:
+
+- **Značky:** použít můžete `{if}`, `{foreach}`, `{for}`, `{while}`, `{switch}`, `{var}`, `{do}`, `{varType}` a `{define}` s `{include}` bloku ze stejného souboru, a to včetně příslušných n:atributů. Neznámou značku kompilátor odmítne.
+- **Filtry:** fungují jen `|noescape` a `|json`. Na ostatní vás kompilátor neupozorní, chyba se objeví až při vykreslení panelu. Volejte proto raději PHP funkce, třeba `{sprintf('%0.1f', $time)}`.
+- **JavaScript v atributech:** v `onclick` a podobných atributech kompilátor hodnoty pro JavaScript neescapuje. Data předávejte skriptům přes atributy `data-*`.
+
+
+Vlastní CSS
+-----------
+
+Chcete zvýraznit volání, která selhala? Styly vložte do prvku `<style>` na začátek šablony, stejně jako to dělají panely v Nette. Třída `tracy-debug` říká, že styly patří k Tracy:
+
+```latte
+<style class="tracy-debug">
+	#tracy-debug .acme-ApiPanel .acme-ApiPanel-error td {
+		background: #ffd2c3;
+	}
+</style>
+```
+
+Panel sdílí stránku s ostatními panely a do verze Tracy 2.12 i s celou vaší aplikací. Aby se navzájem neovlivňovaly, stačí dodržet dvě pravidla.
+
+**Třídy pojmenujte `<vendor>-<NazevPanelu>-<část>`.** Název `acme-ApiPanel` patří prvku s třídou `tracy-inner` a všechno uvnitř k němu přidává svou část: `acme-ApiPanel-error`, `acme-ApiPanel-response`. V Nette najdete například `nette-RoutingPanel-grid` nebo `nette-MailPanel-error`. Vyhněte se obecným názvům jako `error` nebo `active`, které nejspíš používá i vaše aplikace, a také předponě `tracy-`, která patří Tracy. Podle `id` nestylujte, protože panel může být zaregistrovaný vícekrát.
+
+**Každý selektor začněte `#tracy-debug`.** To je prvek, ve kterém je celý Bar. Do verze 2.12 by pravidlo jako `td { background: red }` v panelu přebarvilo i tabulky ve vaší aplikaci. Předpona navíc pomáhá vašemu pravidlu přebít styly samotné Tracy. Pokud to nestačí, selektor zpřesněte, jako jsme to výše udělali přidáním třídy `.acme-ApiPanel`: Tracy do verze 2.12 totiž barví sudé řádky tabulek pomocí `#tracy-debug tr:nth-child(2n) td`.
+
+.[note]
+Dříve jsme doporučovali názvy tříd ve tvaru `tracy-addons-<NazevTridy>`. Pokud je váš panel používá, nemusíte nic měnit.
+
+
+Vlastní JavaScript
+------------------
+
+Přidejme zaškrtávací políčko, které v tabulce nechá jen neúspěšná volání. Umístěte ho nad tabulku:
+
+```latte
+<p><label><input type="checkbox" class="acme-ApiPanel-filter"> jen chyby</label></p>
+```
+
+Do stylů přidejte pravidlo, které ostatní řádky skryje:
+
+```css
+#tracy-debug .acme-ApiPanel-onlyErrors tr:not(:first-child, .acme-ApiPanel-error) {
+	display: none;
+}
+```
+
+A na konec šablony skript:
+
+```latte
+<script>
+{
+	let panel = window.Tracy?.currentPanel ?? document;
+	let content = panel.querySelector('.acme-ApiPanel');
+
+	panel.querySelector('.acme-ApiPanel-filter').addEventListener('change', (e) => {
+		content.classList.toggle('acme-ApiPanel-onlyErrors', e.target.checked);
+	});
+}
+</script>
+```
+
+Nejdůležitější je řádek s `Tracy.currentPanel`. Dokud skript běží, je v této vlastnosti prvek panelu, ke kterému skript patří. Hledejte vždy v něm, nikdy v celém `document`: stejný panel může být na stránce vícekrát a od Tracy 2.13 navíc `document.querySelector()` dovnitř panelů vůbec nevidí. Část `?? document` je tu pro místa, kde není k dispozici, hlavně pro starší verze Tracy. .{data-version:2.12.4}
+
+Co je ještě dobré vědět:
+
+- **Panel si uložte do proměnné.** `Tracy.currentPanel` platí jen po dobu běhu skriptu. Když uživatel později na něco klikne, je v něm už zase `null`.
+- **Skript nechte ve složených závorkách.** Po AJAXovém požadavku se stejný skript spustí znovu. Bez závorek by skončil chybou `Identifier 'panel' has already been declared`. Latte je za značku nepovažuje, protože závorka, za kterou je mezera nebo nový řádek, je pro něj obyčejný text.
+- **Skript se spustí při prvním otevření panelu,** ne při načtení stránky.
+- **Události poslouchejte na prvcích panelu,** ne na `document`. Od verze 2.13 tam v `e.target` už nenajdete prvek, na který se kliklo.
+- **Kód pište přímo do `<script>`.** Prvky `<script src="...">` a `<script type="module">` Tracy v panelech ignoruje.
+
+
+CSS a JavaScript v souborech
+----------------------------
+
+Pokud píšete panel pro vlastní aplikaci, můžete mít styly a skripty i v samostatných souborech. Tracy je načte společně s těmi svými:
 
 ```php
 Tracy\Debugger::$customCssFiles[] = __DIR__ . '/panel.css';
 Tracy\Debugger::$customJsFiles[] = __DIR__ . '/panel.js';
+Tracy\Debugger::enable();
 ```
+
+Soubory nastavte ještě před voláním `enable()`, jinak se nenačtou. Prohlížeč si pro ně totiž chodí samostatným požadavkem a na ten Tracy odpovídá právě v této metodě. V Nette aplikaci ji volá `enableTracy()` ve [třídě Bootstrap |application:bootstrapping], takže uvedené řádky patří ještě před toto volání. Prohlížeč si je také drží v cache, takže po jejich změně obnovte stránku pomocí Ctrl+F5.
+
+Skript ze souboru se spustí při načtení stránky a v tu chvíli jsou panely ještě prázdné. Jak se tedy dozví, že se panel otevřel? Nejelegantnější je definovat si vlastní HTML prvek (custom element):
+
+```js
+if (!customElements.get('acme-api-panel')) {
+	customElements.define('acme-api-panel', class extends HTMLElement {
+		connectedCallback() {
+			let content = this.querySelector('.acme-ApiPanel-calls');
+
+			this.querySelector('.acme-ApiPanel-filter').addEventListener('change', (e) => {
+				content.classList.toggle('acme-ApiPanel-onlyErrors', e.target.checked);
+			});
+		}
+	});
+}
+```
+
+V šabloně jím pak obalíte obsah panelu:
+
+```latte
+<div class="tracy-inner-container">
+	<acme-api-panel>
+		<p><label><input type="checkbox" class="acme-ApiPanel-filter"> jen chyby</label></p>
+		<div class="acme-ApiPanel-calls">
+			<table class="tracy-sortable">...</table>
+		</div>
+	</acme-api-panel>
+</div>
+```
+
+Metodu `connectedCallback()` zavolá prohlížeč sám, kdykoliv se prvek na stránce objeví, a `this` je pokaždé ten správný. `Tracy.currentPanel` tu vůbec nepotřebujete.
+
+Panel zveřejněný jako balíček obvykle nemůže ovlivnit, co se stane před voláním `enable()`, takže ať má styly i skripty raději v šabloně.
+
+
+Na co si dát pozor
+------------------
+
+**Stejný panel může být na stránce vícekrát.** S každým AJAXovým požadavkem a každým přesměrováním přibude na Baru další řádek s vlastními panely. Proto v panelech nepoužívejte `id` a ve skriptech hledejte v `Tracy.currentPanel`.
+
+**Panel jde otevřít v samostatném okně.** Slouží k tomu ikona `¤` v jeho rohu. Nové okno dostane původní HTML kód a skripty se v něm spustí od začátku. K proměnným a knihovnám vaší stránky přístup nemají.
+
+**Panely se vykreslují při každém požadavku,** i když je nikdo neotevře. V metodách `getTab()` a `getPanel()` proto nespouštějte pomalé dotazy a nestartujte session jen kvůli nim. Tracy volá vždy nejdřív `getTab()`, takže si v ní můžete připravit data pro `getPanel()`.
+
+**Omezte počet záznamů.** U AJAXových požadavků a přesměrování se HTML kód panelů ukládá do session. Třeba panel Nette Database ukáže prvních 100 dotazů a pak už jen napíše, že jich bylo víc.
+
+**Neukazujte hesla.** Pokud se mohou objevit ve vypisovaných datech, skryjte je volbou `Tracy\Dumper::KEYS_TO_HIDE => Tracy\Debugger::$keysToHide`.
+
+**Content Security Policy.** Prvky `<script>` a `<style>` v panelech fungují, pokud máte politiku nastavenou podle [návodu |recipes#Content Security Policy]. Prohlížeč zablokuje jen atributy `onclick` a `style`, proto se jim v panelech vyhněte. O nonce se v Baru postará Tracy, ale v panelech na [chybové stránce |#Rozšíření pro Bluescreen] ji musíte přidat sami. .{data-version:2.12.4}
 
 
 Podpora AI agentů .{data-version:2.12.0}
@@ -121,19 +421,21 @@ Podpora AI agentů .{data-version:2.12.0}
 Když prohlížeč ovládá AI agent, Tracy pošle markdown shrnutí Tracy Baru do JS konzole. Vlastní panely mohou nabídnout svůj markdown přidáním metody `getAgentInfo(): ?string` do třídy implementující `IBarPanel`:
 
 ```php
-class DatabasePanel implements Tracy\IBarPanel
+public function getAgentInfo(): ?string
 {
-	public function getTab(): string { /* ... */ }
-	public function getPanel(): string { /* ... */ }
-
-	public function getAgentInfo(): ?string
-	{
-		return "## Database\n\n- Dotazy: {$this->count}\n- Celkový čas: {$this->time} ms\n";
+	if (!$this->calls) {
+		return null;
 	}
+
+	$res = "## API\n\n";
+	foreach ($this->calls as $call) {
+		$res .= "- $call->method $call->url: $call->status, $call->time ms\n";
+	}
+	return $res;
 }
 ```
 
-Vrácený markdown se zařadí do markdown shrnutí baru. Pokud metoda chybí nebo vrátí `null`, panel se ve shrnutí vynechá.
+Vrácený markdown se zařadí do markdown shrnutí baru. Pokud metoda chybí nebo vrátí `null`, panel se ve shrnutí vynechá. Shrnutí můžete napsat i jako [kompilovanou šablonu |#Kompilace šablon]. Stačí, když bude v názvu souboru slovo `agent`, například `panel.agent.latte`, a kompilátor s ní bude zacházet jako s textem, ne jako s HTML.
 
 Více v [integraci Tracy s AI agenty |guide#Podpora AI agentů].
 
@@ -141,21 +443,80 @@ Více v [integraci Tracy s AI agenty |guide#Podpora AI agentů].
 Rozšíření pro Bluescreen
 ========================
 
-Tímto způsobem lze přidávat vlastní vizualizace výjimek nebo panely, které se zobrazí na bluescreen.
+Vlastní panely můžete přidat i na chybovou stránku. Ukážou informace, díky kterým příčinu najdete rychleji. Vraťme se k našemu API: když volání selže, vyhodí aplikace výjimku `ApiException`, která si nese URL a odpověď serveru. Místo hledání v dumpu výjimky je zobrazíme hned pod chybovou zprávou. Do třídy `ApiPanel` přidáme statickou metodu:
 
-Rozšíření se vytvoří tímto příkazem:
 ```php
-Tracy\Debugger::getBlueScreen()->addPanel(function (?Throwable $e) { // zachycená výjimka
+public static function renderException(?\Throwable $e): ?array
+{
+	if (!$e instanceof ApiException) {
+		return null;
+	}
+
 	return [
-		'tab' => '...Popiska...',
-		'panel' => '...HTML kod panelu...',
+		'tab' => 'API',
+		'panel' => '<p class="acme-ApiPanel-url">' . Tracy\Helpers::escapeHtml($e->url) . '</p>'
+			. Tracy\Dumper::toHtml($e->response, [
+				Tracy\Dumper::KEYS_TO_HIDE => Tracy\Debugger::getBlueScreen()->keysToHide,
+			]),
 	];
-});
+}
 ```
 
-Funkce je volána dvakrát, nejprve je v parametru `$e` předána samotná výjimka a vrácený panel se vykreslí na začátku stránky. Pokud nic nevrátí, panel se nevykreslí. Poté je volána s parametrem `null` a vrácený panel se vykreslí pod callstackem. Pokud funkce vrací v poli klíč `'bottom' => true`, panel se vykreslí úplně dole.
+Zbývá ji zaregistrovat. Tři tečky znamenají, že metodu předáváme Tracy, aniž bychom ji volali:
 
-Kromě panelů lze pomocí `addAction()` přidávat i **akce** - klikací odkazy nebo tlačítka, která se objeví v hlavičce chybové stránky vedle vestavěných (jako je *search*):
+```php
+Tracy\Debugger::getBlueScreen()->addPanel(Acme\ApiPanel::renderException(...));
+```
+
+V Nette aplikaci uděláte totéž v konfiguraci:
+
+```neon
+tracy:
+	blueScreen:
+		- Acme\ApiPanel::renderException
+```
+
+Panel pro BlueScreen tedy není objekt s rozhraním `IBarPanel`, ale funkce, která vrací pole s titulkem `tab` a HTML kódem `panel`. Pokud vrátí `null`, nezobrazí se nic.
+
+Tracy funkci volá pro každou výjimku zvlášť, tedy i pro ty předchozí, které vrací `$e->getPrevious()`. Panel se objeví hned pod výjimkou, ke které patří. Nakonec Tracy funkci zavolá ještě jednou a místo výjimky předá `null`. To je místo pro obecné informace, které se k žádné konkrétní výjimce nevážou. Takový panel se zobrazí pod callstackem a do pole můžete přidat další dva klíče:
+
+- `'collapsed' => false` panel rozbalí, jinak je sbalený
+- `'bottom' => true` panel přesune úplně na konec stránky
+
+Pár rad, aby panel dobře sloužil:
+
+- **Neukazujte tajemství.** Panel se ukládá i do reportů v logu. Proto jsme dumpu předali seznam klíčů, které má skrýt, viz [Skrývání citlivých dat |recipes#Skrývání citlivých dat].
+- **Nespoléhejte na aplikaci.** Právě selhala, takže použijte jen to, co si nese výjimka. Neptejte se databáze a nevolejte služby.
+- **Skripty pište** stejně jako v [panelech pro Tracy Bar |#Vlastní JavaScript].
+- **CSS třídy pojmenujte** stejně jako v [panelech pro Tracy Bar |#Vlastní CSS], jen s předponou `#tracy-bs` místo `#tracy-debug`.
+- **Ke každému `<script>` a `<style>` přidejte nonce.** Bez ní nemusí fungovat. .{data-version:2.12.4}
+
+Co je nonce? Náhodný kód, který web s přísnou [Content Security Policy |recipes#Content Security Policy] posílá s každou stránkou v hlavičce. Prohlížeč pak spustí jen skripty a použije jen styly, které mají stejný kód u sebe. Vrátí vám ho metoda `Tracy\Helpers::getNonce()`:
+
+```latte
+<style nonce={Tracy\Helpers::getNonce()}>
+	#tracy-bs .acme-ApiPanel-url {
+		font-weight: bold;
+	}
+</style>
+```
+
+Když HTML skládáte v PHP, nechte si vygenerovat rovnou celý atribut:
+
+```php
+$css = '#tracy-bs .acme-ApiPanel-url { font-weight: bold }';
+$html = '<style' . Tracy\Helpers::getNonce(attr: true) . '>' . $css . '</style>';
+```
+
+Weby bez Content Security Policy se bát nemusí, metoda na nich vrátí `null` a atribut se vůbec nevypíše.
+
+Proč nonce nedoplní Tracy sama? Protože nepozná, který skript jste napsali vy. Kdybyste u nějaké hodnoty zapomněli na escapování a dostal se přes ni do panelu cizí skript, Tracy by ho tím povolila. Takhle ho prohlížeč zablokuje.
+
+
+Akce na BlueScreenu
+-------------------
+
+Pomocí `addAction()` přidáte odkazy, které se objeví v hlavičce chybové stránky vedle těch vestavěných, jako je *search*:
 
 ```php
 Tracy\Debugger::getBlueScreen()->addAction(function (Throwable $e): ?array {

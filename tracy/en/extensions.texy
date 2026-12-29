@@ -6,6 +6,7 @@ Creating Tracy Extensions
 Tracy is a great tool for debugging your application. However, you sometimes might want additional information readily available. We'll show you how to write your own extensions for the Tracy Bar to make development even more pleasant.
 
 - Creating your own Tracy Bar panel
+- Writing its template in Latte and adding custom CSS and JavaScript
 - Creating your own Bluescreen extension
 
 </div>
@@ -19,17 +20,36 @@ Tracy Bar Extensions
 
 Creating a new extension for the Tracy Bar is straightforward. Create an object that implements the `Tracy\IBarPanel` interface, which has two methods: `getTab()` and `getPanel()`. These methods must return the HTML code for the tab (a small label displayed directly on the Bar) and the panel (a popup displayed after clicking the tab). If `getPanel()` returns nothing, only the tab itself is displayed. If `getTab()` returns nothing, nothing is displayed at all, and `getPanel()` is not called.
 
+Let's build a panel that shows which calls your application made to a remote API and how long they took. While the request is being processed, the class only collects the calls. Tracy asks for the HTML at the very end:
+
 ```php
-class ExamplePanel implements Tracy\IBarPanel
+namespace Acme;
+
+use Tracy;
+
+class ApiPanel implements Tracy\IBarPanel
 {
-	public function getTab()
+	private array $calls = [];
+
+	public function addCall(string $method, string $url, int $status, float $time, mixed $response = null): void
 	{
-		return /* ... */;
+		$this->calls[] = (object) [
+			'method' => $method,
+			'url' => $url,
+			'status' => $status,
+			'time' => $time, // in milliseconds
+			'response' => $response,
+		];
 	}
 
-	public function getPanel()
+	public function getTab(): ?string
 	{
-		return /* ... */;
+		// returns the HTML code of the tab
+	}
+
+	public function getPanel(): ?string
+	{
+		// returns the HTML code of the panel
 	}
 }
 ```
@@ -38,19 +58,27 @@ class ExamplePanel implements Tracy\IBarPanel
 Registration
 ------------
 
-Registration is done by calling `Tracy\Debugger::getBar()->addPanel()`:
+Registration is done by calling `Tracy\Debugger::getBar()->addPanel()`. The code that talks to the API then reports every call to the panel:
 
 ```php
-Tracy\Debugger::getBar()->addPanel(new ExamplePanel);
+$panel = new Acme\ApiPanel;
+Tracy\Debugger::getBar()->addPanel($panel);
+
+$panel->addCall('GET', 'https://api.example.com/users/1', 200, 38.2);
 ```
 
-Alternatively, you can register the panel directly in the application configuration:
+In a Nette application, make the panel a service and register it in the configuration. Other services can then ask for it in their constructor:
 
 ```neon
+services:
+	apiPanel: Acme\ApiPanel
+
 tracy:
 	bar:
-		- ExamplePanel
+		- @apiPanel
 ```
+
+If nobody needs to pass data to the panel, a class name is enough, for example `- Acme\ExamplePanel`.
 
 
 Tab HTML Code
@@ -67,6 +95,24 @@ Should look something like this:
 
 The image should be in SVG format. If an explanatory tooltip is not needed, the outer `<span>` can be omitted.
 
+Tracy wraps the whole tab in a link that opens the panel, so don't put any other links in it. And when there is nothing to show, return `null`, so that the panel doesn't take up space on the Bar. The Nette Mail panel, for example, appears only when the application has sent an email.
+
+Our panel will show the number of calls on the tab:
+
+```php
+public function getTab(): ?string
+{
+	if (!$this->calls) {
+		return null;
+	}
+
+	return '<span title="API calls">
+		<svg viewBox="0 0 24 24"><path fill="#4a90d9" d="M4 4h16v12H8l-4 4z"/></svg>
+		<span class="tracy-label">' . count($this->calls) . '</span>
+	</span>';
+}
+```
+
 
 Panel HTML Code
 ---------------
@@ -76,43 +122,297 @@ Should look something like this:
 ```latte
 <h1>Title</h1>
 
-<div class="tracy-inner">
+<div class="tracy-inner acme-ApiPanel">
 <div class="tracy-inner-container">
 	... content ...
 </div>
 </div>
 ```
 
-The title should either be the same as the tab title or contain additional information.
-
-Keep in mind that a single extension might be registered multiple times, perhaps with different settings. Therefore, for styling, you cannot use CSS IDs, only classes, preferably in the format `tracy-addons-<ClassName>[-<optional>]`. Add this class to the div along with the `tracy-inner` class. When writing CSS, it's useful to prefix selectors with `#tracy-debug .your-class`, as this gives the rule higher specificity than the reset styles.
+The title should either be the same as the tab title or contain additional information. The two `<div>` elements make sure that long content can be scrolled. The class `acme-ApiPanel` is our own, and we'll use it for [styles |#Custom CSS] and [scripts |#Custom JavaScript].
 
 
-Default Styles
---------------
+Tables, Toggles, and Dumps
+--------------------------
 
-In the panel, `<a>`, `<table>`, `<pre>`, and `<code>` elements have predefined styles. If you want to create a link that hides and shows another element, connect them using `href` and `id` attributes and the `tracy-toggle` class:
+You get a lot for free. In the panel, `<a>`, `<table>`, `<pre>`, and `<code>` elements have predefined styles, and a table with the class `tracy-sortable` can be sorted by clicking its header. If the text of a cell is not suitable for sorting, put the value in the `data-order` attribute:
 
 ```latte
-<a href="#tracy-addons-ClassName-{$counter}" class="tracy-toggle">Details</a>
-
-<div id="tracy-addons-ClassName-{$counter}">...</div>
+<table class="tracy-sortable">
+	<tr><th>URL</th><th>Time</th></tr>
+	<tr><td>/users/1</td><td data-order="1250">1.25 s</td></tr>
+</table>
 ```
 
-If the default state is collapsed, add the class `tracy-collapsed` to both elements.
+Want to hide details behind a link? Give it the class `tracy-toggle` and say in the `data-tracy-ref` attribute which element it shows and hides. If it should be collapsed at first, add the class `tracy-collapsed` to both elements:
 
-Use a static counter to prevent duplicate IDs on one page.
+```latte
+<td>
+	<a href="#" class="tracy-toggle tracy-collapsed" data-tracy-ref="^td .acme-ApiPanel-response">response</a>
+	<div class="acme-ApiPanel-response tracy-collapsed">...</div>
+</td>
+```
+
+The expression `^td .acme-ApiPanel-response` means: go up to the nearest `<td>` and find an element with this class in it. Without the `data-tracy-ref` attribute, the link controls the element right after it.
+
+.[note]
+The link can also point to an `id`, as in `href="#details"`. But the same panel may be on the page [several times |#What to Watch Out For], and before version 2.12.4, the link would then open the details in a different one. That's why `data-tracy-ref` is the better choice.
+
+You can print variables the same way `dump()` does, using `Tracy\Dumper::toHtml($value, [Tracy\Dumper::LIVE => true])`. The `LIVE` option is meant for panels: the browser renders nested structures only when you expand them. The other options, including those that limit the depth and the number of items, are described on the [Dumper |dumper] page.
 
 
-Custom Assets
--------------
+Panel Template
+--------------
 
-If your panel needs its own stylesheet or script, you can have Tracy load extra files alongside its own assets:
+HTML glued together from strings in PHP soon becomes unreadable, so put it in a separate file next to the class. Plain PHP will do, for example `templates/panel.phtml`:
+
+```php
+<?php use Tracy\Helpers; ?>
+<h1>API calls: <?= count($calls) ?></h1>
+
+<div class="tracy-inner acme-ApiPanel">
+<div class="tracy-inner-container">
+	<table class="tracy-sortable">
+		<tr><th>URL</th><th>Status</th></tr>
+		<?php foreach ($calls as $call): ?>
+		<tr>
+			<td><?= Helpers::escapeHtml($call->method . ' ' . $call->url) ?></td>
+			<td><?= Helpers::escapeHtml($call->status) ?></td>
+		</tr>
+		<?php endforeach ?>
+	</table>
+</div>
+</div>
+```
+
+The `Tracy\Helpers::capture()` method runs the template and returns its output as a string. The tab can have its own template too. For the panel, it looks like this:
+
+```php
+public function getPanel(): ?string
+{
+	return Tracy\Helpers::capture(function () {
+		$calls = $this->calls;
+		require __DIR__ . '/templates/panel.phtml';
+	});
+}
+```
+
+Everything you print must go through `Helpers::escapeHtml()`, which replaces characters with a special meaning in HTML. This is called escaping. Forget it once and a `<` character in a URL breaks the panel. In the worst case, someone else's JavaScript runs in it.
+
+
+Templates in Latte
+------------------
+
+Escaping is exactly the kind of work you can leave to [Latte |latte:]. It takes care of it for you, and the template is easier to read. This is `templates/panel.latte`, now with the time and the details of the response:
+
+```latte
+{varType stdClass[] $calls}
+
+<h1>API calls: {count($calls)}</h1>
+
+<div class="tracy-inner acme-ApiPanel">
+<div class="tracy-inner-container">
+	<table class="tracy-sortable">
+		<tr>
+			<th>URL</th>
+			<th>Status</th>
+			<th>Time</th>
+		</tr>
+		<tr n:foreach="$calls as $call" class={$call->status >= 400 ? acme-ApiPanel-error}>
+			<td>
+				{$call->method} {$call->url}
+				{if $call->response !== null}
+					<a href="#" class="tracy-toggle tracy-collapsed" data-tracy-ref="^td .acme-ApiPanel-response">response</a>
+					<div class="acme-ApiPanel-response tracy-collapsed">
+						{Tracy\Dumper::toHtml($call->response, [Tracy\Dumper::LIVE => true])|noescape}
+					</div>
+				{/if}
+			</td>
+			<td>{$call->status}</td>
+			<td data-order="{$call->time}">{sprintf('%0.1f', $call->time)} ms</td>
+		</tr>
+	</table>
+</div>
+</div>
+```
+
+The `{varType}` tag prints nothing and only tells your editor the type of the variable. Rows with failed calls get the class `acme-ApiPanel-error`, which we'll use for [highlighting |#Custom CSS]. And because `Tracy\Dumper::toHtml()` returns finished HTML, we turn off escaping for it using the `|noescape` filter.
+
+If the panel is only for your own application and Latte is installed there, simply let Latte render it:
+
+```php
+public function getPanel(): ?string
+{
+	$latte = new \Latte\Engine;
+	$latte->setCacheDirectory('/path/to/cache');
+	return $latte->renderToString(__DIR__ . '/templates/panel.latte', ['calls' => $this->calls]);
+}
+```
+
+
+Compiling Templates
+-------------------
+
+Are you going to publish the panel as a package? Then do what Nette does. Its panels are written in Latte too, but the packages contain templates already compiled to plain PHP. Such a panel doesn't need Latte, so it works in every application, whether the application uses Latte or not, and regardless of the version.
+
+The compiler is in the Tracy repository. It is not part of the Composer package, so clone the repository:
+
+```shell
+git clone https://github.com/nette/tracy
+cd tracy/tools/latte-convert
+composer install
+php compile.php /path/to/extension/src/templates
+```
+
+From each `.latte` file, it creates a `.phtml` file in the neighboring `dist/` directory:
+
+/--pre
+<b>src/</b>
+├── <b>ApiPanel.php</b>
+├── <b>templates/</b>          ← this is what you edit
+│   ├── <b>panel.latte</b>
+│   └── <b>tab.latte</b>
+└── <b>dist/</b>               ← this is what the panel loads
+    ├── <b>panel.phtml</b>
+    └── <b>tab.phtml</b>
+\--
+
+You load the compiled template just like a handwritten one, using `require __DIR__ . '/dist/panel.phtml'` inside `Tracy\Helpers::capture()`. Commit the `dist/` directory to the repository and run the compiler again after every change to a template.
+
+The result has to work without Latte, so you can't use everything in these templates:
+
+- **Tags:** you can use `{if}`, `{foreach}`, `{for}`, `{while}`, `{switch}`, `{var}`, `{do}`, `{varType}`, and `{define}` with `{include}` of a block from the same file, including the corresponding n:attributes. The compiler refuses unknown tags.
+- **Filters:** only `|noescape` and `|json` work. The compiler doesn't warn you about the others. The error shows up only when the panel is rendered. So call PHP functions instead, such as `{sprintf('%0.1f', $time)}`.
+- **JavaScript in attributes:** the compiler doesn't escape values for JavaScript in `onclick` and similar attributes. Pass data to scripts through `data-*` attributes.
+
+
+Custom CSS
+----------
+
+Do you want to highlight failed calls? Put the styles in a `<style>` element at the beginning of the template, just like the panels in Nette do. The class `tracy-debug` marks them as styles that belong to Tracy:
+
+```latte
+<style class="tracy-debug">
+	#tracy-debug .acme-ApiPanel .acme-ApiPanel-error td {
+		background: #ffd2c3;
+	}
+</style>
+```
+
+The panel shares the page with other panels, and up to Tracy 2.12 with your whole application too. Two rules keep them from affecting each other.
+
+**Name classes `<vendor>-<PanelName>-<part>`.** The name `acme-ApiPanel` belongs to the element with the class `tracy-inner`, and everything inside it adds its own part: `acme-ApiPanel-error`, `acme-ApiPanel-response`. In Nette, you'll find `nette-RoutingPanel-grid` or `nette-MailPanel-error`, for example. Avoid general names such as `error` or `active`, which your application probably uses as well, and the `tracy-` prefix, which belongs to Tracy. Don't style by `id`, because a panel can be registered several times.
+
+**Start every selector with `#tracy-debug`.** This is the element that contains the whole Bar. Up to version 2.12, a rule such as `td { background: red }` in a panel would also repaint the tables of your application. The prefix also helps your rule win over Tracy's own styles. If it still doesn't win, make the selector more specific, as we did above by adding the class `.acme-ApiPanel`: Tracy up to version 2.12 colors the even rows of tables using `#tracy-debug tr:nth-child(2n) td`.
+
+.[note]
+We used to recommend class names in the form `tracy-addons-<ClassName>`. If your panel uses them, you don't need to change anything.
+
+
+Custom JavaScript
+-----------------
+
+Let's add a checkbox that leaves only the failed calls in the table. Put it above the table:
+
+```latte
+<p><label><input type="checkbox" class="acme-ApiPanel-filter"> only errors</label></p>
+```
+
+Add a rule to the styles that hides the other rows:
+
+```css
+#tracy-debug .acme-ApiPanel-onlyErrors tr:not(:first-child, .acme-ApiPanel-error) {
+	display: none;
+}
+```
+
+And add a script to the end of the template:
+
+```latte
+<script>
+{
+	let panel = window.Tracy?.currentPanel ?? document;
+	let content = panel.querySelector('.acme-ApiPanel');
+
+	panel.querySelector('.acme-ApiPanel-filter').addEventListener('change', (e) => {
+		content.classList.toggle('acme-ApiPanel-onlyErrors', e.target.checked);
+	});
+}
+</script>
+```
+
+The most important line is the one with `Tracy.currentPanel`. While the script is running, this property contains the element of the panel the script belongs to. Always search in it and never in the whole `document`: the same panel may be on the page several times, and since Tracy 2.13, `document.querySelector()` can't see inside panels at all. The `?? document` part is for places where it isn't available, especially for older versions of Tracy. .{data-version:2.12.4}
+
+What else is good to know:
+
+- **Save the panel to a variable.** `Tracy.currentPanel` is valid only while the script is running. When the user clicks something later, it is `null` again.
+- **Keep the script in curly braces.** After an AJAX request, the same script runs once more. Without the braces, it would end with the error `Identifier 'panel' has already been declared`. Latte doesn't mistake them for a tag, because a brace followed by a space or a new line is ordinary text.
+- **The script runs when the panel is first opened,** not when the page loads.
+- **Listen for events on the panel's elements,** not on `document`. Since version 2.13, `e.target` there no longer contains the element that was clicked.
+- **Write the code directly in `<script>`.** Tracy ignores the elements `<script src="...">` and `<script type="module">` in panels.
+
+
+CSS and JavaScript in Files
+---------------------------
+
+If you are writing a panel for your own application, you can also keep styles and scripts in separate files. Tracy will load them together with its own:
 
 ```php
 Tracy\Debugger::$customCssFiles[] = __DIR__ . '/panel.css';
 Tracy\Debugger::$customJsFiles[] = __DIR__ . '/panel.js';
+Tracy\Debugger::enable();
 ```
+
+Set the files before calling `enable()`, otherwise they won't be loaded. The browser fetches them with a separate request, which Tracy answers right inside this method. In a Nette application, it is called by `enableTracy()` in the [Bootstrap class |application:bootstrapping], so put the lines before it. The browser also keeps them in its cache, so after changing them, reload the page with Ctrl+F5.
+
+The script in the file runs when the page loads, and at that moment the panels are still empty. So how does it find out that a panel has been opened? The most elegant way is to define a custom element:
+
+```js
+if (!customElements.get('acme-api-panel')) {
+	customElements.define('acme-api-panel', class extends HTMLElement {
+		connectedCallback() {
+			let content = this.querySelector('.acme-ApiPanel-calls');
+
+			this.querySelector('.acme-ApiPanel-filter').addEventListener('change', (e) => {
+				content.classList.toggle('acme-ApiPanel-onlyErrors', e.target.checked);
+			});
+		}
+	});
+}
+```
+
+In the template, you then wrap the content of the panel in it:
+
+```latte
+<div class="tracy-inner-container">
+	<acme-api-panel>
+		<p><label><input type="checkbox" class="acme-ApiPanel-filter"> only errors</label></p>
+		<div class="acme-ApiPanel-calls">
+			<table class="tracy-sortable">...</table>
+		</div>
+	</acme-api-panel>
+</div>
+```
+
+The browser calls the `connectedCallback()` method by itself whenever the element appears on the page, and `this` is the right one every time. You don't need `Tracy.currentPanel` at all.
+
+A panel published as a package usually can't influence what happens before `enable()` is called, so it should keep its styles and scripts in the template.
+
+
+What to Watch Out For
+---------------------
+
+**The same panel can be on the page several times.** With every AJAX request and every redirect, another row with its own panels is added to the Bar. That's why you shouldn't use `id` in panels, and scripts should search in `Tracy.currentPanel`.
+
+**The panel can be opened in a separate window.** This is what the `¤` icon in its corner does. The new window gets the original HTML code, and the scripts run in it from the beginning. They have no access to the variables and libraries of your page.
+
+**Panels are rendered with every request,** even if nobody opens them. So don't run slow queries in `getTab()` and `getPanel()`, and don't start a session just because of them. Tracy always calls `getTab()` first, so you can prepare data in it for `getPanel()`.
+
+**Limit the number of records.** For AJAX requests and redirects, the HTML code of the panels is stored in the session. The Nette Database panel, for example, shows the first 100 queries and then just notes that there were more.
+
+**Don't show passwords.** If they may appear in dumped data, hide them using the option `Tracy\Dumper::KEYS_TO_HIDE => Tracy\Debugger::$keysToHide`.
+
+**Content Security Policy.** The elements `<script>` and `<style>` in panels work if you have set up the policy as described in [the recipe |recipes#Content Security Policy]. The browser blocks only the attributes `onclick` and `style`, so avoid them in panels. In the Bar, Tracy takes care of the nonce, but in panels on the [error page |#Bluescreen Extensions] you have to add it yourself. .{data-version:2.12.4}
 
 
 AI Agent Support .{data-version:2.12.0}
@@ -121,19 +421,21 @@ AI Agent Support .{data-version:2.12.0}
 When an AI agent drives the browser, Tracy sends a markdown summary of the Tracy Bar to the JS console. Custom panels can supply their own markdown by adding a `getAgentInfo(): ?string` method to their `IBarPanel` implementation:
 
 ```php
-class DatabasePanel implements Tracy\IBarPanel
+public function getAgentInfo(): ?string
 {
-	public function getTab(): string { /* ... */ }
-	public function getPanel(): string { /* ... */ }
-
-	public function getAgentInfo(): ?string
-	{
-		return "## Database\n\n- Queries: {$this->count}\n- Total time: {$this->time} ms\n";
+	if (!$this->calls) {
+		return null;
 	}
+
+	$res = "## API\n\n";
+	foreach ($this->calls as $call) {
+		$res .= "- $call->method $call->url: $call->status, $call->time ms\n";
+	}
+	return $res;
 }
 ```
 
-The returned markdown is included in the bar's markdown summary. When the method is missing or returns `null`, the panel is omitted from the summary.
+The returned markdown is included in the bar's markdown summary. When the method is missing or returns `null`, the panel is omitted from the summary. You can also write the summary as a [compiled template |#Compiling Templates]. Just put the word `agent` in the file name, for example `panel.agent.latte`, and the compiler will treat it as text instead of HTML.
 
 See [Tracy's AI agent integration |guide#AI Agent Support] for the full picture.
 
@@ -141,21 +443,80 @@ See [Tracy's AI agent integration |guide#AI Agent Support] for the full picture.
 Bluescreen Extensions
 =====================
 
-This way, you can add custom exception visualizations or panels that will appear on the bluescreen.
+You can add your own panels to the error page too. They show information that helps you find the cause faster. Let's return to our API: when a call fails, the application throws an `ApiException`, which carries the URL and the response of the server. Instead of looking for them in the dump of the exception, we'll display them right below the error message. Let's add a static method to the `ApiPanel` class:
 
-An extension is created like this:
 ```php
-Tracy\Debugger::getBlueScreen()->addPanel(function (?Throwable $e) { // caught exception
+public static function renderException(?\Throwable $e): ?array
+{
+	if (!$e instanceof ApiException) {
+		return null;
+	}
+
 	return [
-		'tab' => '...Title...',
-		'panel' => '...HTML panel content...',
+		'tab' => 'API',
+		'panel' => '<p class="acme-ApiPanel-url">' . Tracy\Helpers::escapeHtml($e->url) . '</p>'
+			. Tracy\Dumper::toHtml($e->response, [
+				Tracy\Dumper::KEYS_TO_HIDE => Tracy\Debugger::getBlueScreen()->keysToHide,
+			]),
 	];
-});
+}
 ```
 
-The function is called twice. First, the exception itself is passed in the `$e` parameter (if an exception occurred), and the returned panel is rendered at the beginning of the page. If it returns `null` or an empty array, the panel is not rendered. Then, it is called with `$e = null`, and the returned panel is rendered below the call stack. If the function returns `'bottom' => true` in the array, the panel is rendered at the very bottom.
+All that remains is to register it. The three dots mean that we pass the method to Tracy without calling it:
 
-Besides panels, you can also add **actions** using `addAction()` - clickable links or buttons that appear in the header of the error page next to the built-in ones (such as *search*):
+```php
+Tracy\Debugger::getBlueScreen()->addPanel(Acme\ApiPanel::renderException(...));
+```
+
+In a Nette application, do the same in the configuration:
+
+```neon
+tracy:
+	blueScreen:
+		- Acme\ApiPanel::renderException
+```
+
+A panel for BlueScreen is therefore not an object with the `IBarPanel` interface, but a function that returns an array with the title `tab` and the HTML code `panel`. If it returns `null`, nothing is displayed.
+
+Tracy calls the function for each exception separately, that is, also for the previous ones that `$e->getPrevious()` returns. The panel appears right below the exception it belongs to. Finally, Tracy calls the function once more with `null` instead of an exception. This is the place for general information that doesn't relate to a specific exception. Such a panel is displayed below the call stack, and you can add two more keys to the array:
+
+- `'collapsed' => false` expands the panel, which is otherwise collapsed
+- `'bottom' => true` moves the panel to the very end of the page
+
+A few tips to make the panel work well:
+
+- **Don't show secrets.** The panel is also saved in the reports in the log. That's why we passed the list of keys to hide to the dump, see [Hiding Sensitive Data |recipes#Hiding Sensitive Data].
+- **Don't rely on the application.** It has just failed, so use only what the exception carries. Don't query the database and don't call services.
+- **Write scripts** the same way as in [panels for the Tracy Bar |#Custom JavaScript].
+- **Name CSS classes** the same way as in [panels for the Tracy Bar |#Custom CSS], only with the prefix `#tracy-bs` instead of `#tracy-debug`.
+- **Add a nonce to every `<script>` and `<style>`.** They may not work without it. .{data-version:2.12.4}
+
+What is a nonce? A random code that a site with a strict [Content Security Policy |recipes#Content Security Policy] sends in a header with every page. The browser then runs only the scripts and applies only the styles that carry the same code. The method `Tracy\Helpers::getNonce()` returns it:
+
+```latte
+<style nonce={Tracy\Helpers::getNonce()}>
+	#tracy-bs .acme-ApiPanel-url {
+		font-weight: bold;
+	}
+</style>
+```
+
+If you build the HTML in PHP, let the method generate the whole attribute:
+
+```php
+$css = '#tracy-bs .acme-ApiPanel-url { font-weight: bold }';
+$html = '<style' . Tracy\Helpers::getNonce(attr: true) . '>' . $css . '</style>';
+```
+
+Sites without a Content Security Policy have nothing to worry about: the method returns `null` there and the attribute isn't printed at all.
+
+Why doesn't Tracy add the nonce by itself? Because it can't tell which script was written by you. If you forgot to escape a value and a foreign script got into the panel through it, Tracy would allow it to run. This way, the browser blocks it.
+
+
+BlueScreen Actions
+------------------
+
+Using `addAction()`, you can add links that appear in the header of the error page next to the built-in ones, such as *search*:
 
 ```php
 Tracy\Debugger::getBlueScreen()->addAction(function (Throwable $e): ?array {
